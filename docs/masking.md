@@ -60,10 +60,27 @@ A recognizer is a model and makes mistakes both ways. Some names will be
 missed, more of them in some languages than in others, and some ordinary words
 masked: they come back in the answer, but the model does not see them.
 
-`GlinerRecognizer` downloads its model, 1.2 GB, the first time it is created,
-and uses about 2 GB of memory. `weights="fp16"` takes about half of both and
-finds the same names in about twice the time; `weights="uint8"` takes 0.35 GB
-and is the fastest, but misses more. `model_dir=` uses files you have already.
+### Choosing the model files
+
+`GlinerRecognizer` downloads its model the first time it is created;
+`model_dir=` uses files you have already. `weights=` chooses between three
+versions of it:
+
+| `weights=` | Download | Memory | Per sentence | Names found, Italian / English | Right among those reported |
+|---|---|---|---|---|---|
+| `"fp32"` (default) | 1.2 GB | about 2 GB | 50 to 60 ms | 91% / 90% | 91% / 90% |
+| `"fp16"` | 0.6 GB | about 1.1 GB | about 160 ms | the same | the same |
+| `"uint8"` | 0.35 GB | about 0.9 GB | about 40 ms | 84% / 85% | 93% / 94% |
+
+On a server with little memory use `"fp16"`: same names, more time. On long
+texts the default is about 1.6 times as fast as `"fp16"`, not three times.
+`"uint8"` was also weaker in Chinese and Japanese.
+
+Measured on a laptop processor without a GPU, on 60 Italian and 60 English
+sentences from Wikipedia: people, places and organizations together. The
+sample is small and the English pronoun rule was written after seeing it, so
+take the figures as an indication and measure on your own texts. A higher
+`threshold` reports fewer ordinary words and misses more names.
 
 ## When something goes wrong
 

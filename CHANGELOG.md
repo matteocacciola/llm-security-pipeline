@@ -13,7 +13,8 @@ that pre-1.0 minor releases may include breaking changes, called out below.
 
 - **Local models for any language**, behind the new `models` extra:
   `InjectionClassifier`, a detector for attacks the phrase lists do not have,
-  and `GlinerRecognizer`, which finds people, places and organizations. Both
+  and `GlinerRecognizer`, which finds people, places and organizations, with
+  `weights=` to trade memory for speed (see `docs/masking.md`). Both
   run on the machine, are downloaded at a pinned revision, and refuse to start
   if they do not work on its processor.
 - `Entity` and `EntityRecognizer`, the interface for anything that can say
