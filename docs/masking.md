@@ -33,6 +33,16 @@ the next turn. Leave your own system prompt out of it.
 A name recognized in one message is hidden in the others too, even where the
 recognizer misses it, and a full name also in other capitals.
 
+A streamed answer works the same way:
+
+```python
+guarded = pipeline.guard_stream(model_stream, principal=user, masked=masked)
+async for text in guarded:
+    await websocket.send(text)
+if guarded.blocked:
+    await websocket.replace(guarded.replacement_text)
+```
+
 ## What is masked
 
 | | Found by |

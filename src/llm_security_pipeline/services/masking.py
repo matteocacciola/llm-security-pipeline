@@ -70,9 +70,14 @@ _LINK_RES = (
     re.compile(r"(?:https?:|[/\\]{2}|www\.|mailto:|\]\(\s*|\w\.\w{2,63}/)\S*", re.IGNORECASE),
     # Between angle brackets Markdown allows spaces in an address.
     re.compile(r"\](?:\(|:)\s*<[^\n]*"),
-    # An HTML tag with attributes, quoted ones whole.
-    re.compile(r"<[a-z][\w:-]*\s(?:\"[^\"]*\"|'[^']*'|<\w+_\d+>|[^\"'<>])*", re.IGNORECASE),
+    # An HTML tag with attributes, quoted ones whole, closed or not.
+    re.compile(r"<[a-z][\w:-]*\s(?:\"[^\"]*\"?|'[^']*'?|<\w+_\d+>|[^\"'<>])*", re.IGNORECASE),
 )
+
+# How much of a stream is kept to recognize a link, and how much of it is
+# enough to see one begin.
+_CONTEXT_CHARS = 4096
+_LINK_START_CHARS = 256
 
 # Scripts that put no space between words, or attach endings to a name.
 _UNSPACED_RE = re.compile(r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
@@ -131,25 +136,113 @@ class Masked:
     _values: dict[str, str] = field(default_factory=dict, repr=False)
 
     def restore(self, text: str) -> str:
+        return _restored(text, self._values, 0)
+
+    def restorer(self) -> StreamRestorer:
+        """The same, for text that arrives in pieces."""
+        return StreamRestorer(self._values)
+
+
+def _links(text: str) -> tuple[list[int], list[int]]:
+    """Where links start and end, as disjoint stretches in order."""
+    starts: list[int] = []
+    ends: list[int] = []
+    for start, end in sorted(match.span() for pattern in _LINK_RES for match in pattern.finditer(text)):
+        if ends and start <= ends[-1]:
+            ends[-1] = max(ends[-1], end)
+        else:
+            starts.append(start)
+            ends.append(end)
+    return starts, ends
+
+
+def _restored(text: str, values: dict[str, str], begin: int) -> str:
+    """`text[begin:]` with the data back in it. What comes before `begin`
+    tells whether that is inside a link."""
+    if not values or not _PLACEHOLDER_RE.search(text, begin):
+        return text[begin:]
+    starts, ends = _links(text)
+    parts, position = [], begin
+    for match in _PLACEHOLDER_RE.finditer(text, begin):
+        link = bisect_right(ends, match.start())
+        if link < len(starts) and starts[link] < match.end():
+            continue
+        parts += [text[position:match.start()], values.get(match[0].upper(), match[0])]
+        position = match.end()
+    return "".join([*parts, text[position:]])
+
+
+def _shortened(text: str) -> str:
+    """The end of `text`, preceded by as little as leaves open the links that
+    are. A link can stay open for a whole answer, and reading it again from
+    its start for every piece would take longer each time."""
+    cut = max(0, len(text) - _LINK_START_CHARS)
+    found = [list(pattern.finditer(text)) for pattern in _LINK_RES]
+    # Not through the middle of anything that would then read differently,
+    # except a link that began long before.
+    while True:
+        moved = min((
+            match.start() for matches in found for match in matches
+            if match.start() < cut < match.end()
+            and (match.end() < len(text) or match.start() > cut - _LINK_START_CHARS)
+        ), default=cut)
+        partial = re.search(r"<\w*$", text[max(0, moved - _LINK_START_CHARS):moved])
+        if partial:
+            moved -= len(partial[0])
+        if moved == cut:
+            break
+        cut = moved
+
+    address, bracketed, tag = (
+        text[matches[-1].start():cut] if matches and matches[-1].end() == len(text) else "" for matches in found
+    )
+    opening = "](< " if bracketed else ""
+    if tag:
+        quotes = re.findall(r"\"[^\"]*\"?|'[^']*'?", tag)
+        still_quoted = quotes and (len(quotes[-1]) == 1 or quotes[-1][-1] != quotes[-1][0])
+        opening += "<a " + (quotes[-1][0] if still_quoted else "")
+    if address:
+        # Spaces may still come between the parenthesis and the address.
+        opening += "](" if re.fullmatch(r"\]\(\s*", address) else "//"
+    return opening + text[cut:]
+
+
+class StreamRestorer:
+    """Puts the data back in a text that arrives in pieces, with the result
+    `Masked.restore` would give for the whole.
+
+    That works because only what comes before a placeholder decides whether it
+    is in a link. All that is held back is a placeholder still incomplete.
+    """
+
+    def __init__(self, values: dict[str, str]):
+        self._values = values
+        self._held = ""
+        # What was already handed out, as far back as it matters.
+        self._context = ""
+
+    def feed(self, text: str) -> str:
+        text = self._held + text
+        cut = text.rfind("<")
+        if cut == -1 or not any(name.startswith(text[cut:].upper()) and len(name) > len(text) - cut for name in self._values):
+            cut = len(text)
+        self._held = text[cut:]
+        return self._pass(text[:cut])
+
+    def finish(self) -> str:
+        """What was held back for a placeholder that never came."""
+        held, self._held = self._held, ""
+        return self._pass(held)
+
+    def _pass(self, text: str) -> str:
         if not self._values:
             return text
-        # As disjoint stretches in order, to look each placeholder up quickly.
-        starts: list[int] = []
-        ends: list[int] = []
-        for start, end in sorted(match.span() for pattern in _LINK_RES for match in pattern.finditer(text)):
-            if ends and start <= ends[-1]:
-                ends[-1] = max(ends[-1], end)
-            else:
-                starts.append(start)
-                ends.append(end)
-
-        def value(match: re.Match[str]) -> str:
-            link = bisect_right(ends, match.start())
-            if link < len(starts) and starts[link] < match.end():
-                return match[0]
-            return self._values.get(match[0].upper(), match[0])
-
-        return _PLACEHOLDER_RE.sub(value, text)
+        begin = len(self._context)
+        self._context += text
+        out = _restored(self._context, self._values, begin)
+        if len(self._context) > _CONTEXT_CHARS:
+            self._context = _shortened(self._context)
+        return out
 
 
 def _label(category: str) -> str:

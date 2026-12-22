@@ -236,6 +236,11 @@ async def test_tags_around_the_text_stay():
     assert "Anna" not in masked.texts[0]
 
 
+async def test_a_name_around_a_tag_is_hidden_on_both_sides():
+    async with build(Names(person=["Anna <B> Rossi"])) as pipeline:
+        assert (await pipeline.mask(["Anna <B> Rossi"])).texts == ("<PERSON_1><B><PERSON_2>",)
+
+
 async def test_a_text_too_long_to_check_is_not_sent():
     async with build() as pipeline:
         with pytest.raises(MaskingUnavailable, match="longer"):

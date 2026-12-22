@@ -192,7 +192,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     (f"{SRC}/contrib/onnx_models.py",
      "                if in_line <= _LIST_LINE_WORDS:", "                if False:", "names one per line run together"),
     (f"{SRC}/services/masking.py",
-     "            if link < len(starts) and starts[link] < match.end():", "            if False:",
+     "        if link < len(starts) and starts[link] < match.end():", "        if False:",
      "personal data put back inside a link"),
     (f"{SRC}/services/masking.py",
      "            while f\"<{label}_{number}>\" in taken:", "            while False:",
@@ -208,6 +208,14 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     (f"{SRC}/pipeline.py",
      "return json.dumps([principal, session_id])", "return json.dumps([session_id])",
      "placeholder table shared between users"),
+    (f"{SRC}/services/masking.py",
+     "        begin = len(self._context)\n        self._context += text\n",
+     "        begin = 0\n        self._context = text\n", "link forgotten between two pieces of a stream"),
+    (f"{SRC}/services/masking.py",
+     "        self._held = text[cut:]\n        return self._pass(text[:cut])", "        return self._pass(text)",
+     "placeholder split across a stream not put back"),
+    (f"{SRC}/services/masking.py",
+     "    return opening + text[cut:]", "    return text[cut:]", "long link forgotten in a stream"),
 ]
 
 

@@ -21,7 +21,8 @@ that pre-1.0 minor releases may include breaking changes, called out below.
   and `await pipeline.mask([...])` replace names, addresses, account numbers
   and credentials with placeholders such as `<PERSON_1>` before the model sees
   them; `post_process(reply, masked=masked)` puts them back after the answer
-  has been checked, and never inside a link. If the text cannot be checked,
+  has been checked, and never inside a link. `guard_stream(..., masked=masked)`
+  does the same for a stream. If the text cannot be checked,
   `MaskingUnavailable` is raised and nothing is sent. See `docs/masking.md`.
 - `RedisPlaceholderStore`, behind the `redis-masking` extra, for when the
   process that puts the data back is not the one that masked it. Encrypted,

@@ -82,6 +82,8 @@ Tests live in `tests/` and run with pytest (`asyncio_mode = "auto"`, see
 - `test_onnx_models.py` – the local models, with stand-ins for the runtime.
   With `LLM_SECURITY_MODEL_DIR` set to a folder holding `gliner/` and
   `injection/`, also the real ones.
+- `test_masking_stream.py` – the same for an answer that arrives in pieces,
+  wherever it is cut.
 - `test_masking.py` – personal data masked and put back, what happens when it
   cannot be, and the encrypted table in Redis.
 - `test_external_batch.py` – that a batch of chunks gets the verdicts,

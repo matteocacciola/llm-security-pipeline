@@ -375,6 +375,7 @@ class GuardedStream:
         holdback_chars: int = DEFAULT_HOLDBACK_CHARS,
         principal: str | None = None,
         min_chunk_chars: int = DEFAULT_MIN_CHUNK_CHARS,
+        masked: Masked | None = None,
     ):
         self._pipeline = pipeline
         self._source = source
@@ -410,11 +411,26 @@ class GuardedStream:
         self.replacement_text: str | None = None
         self.leaked_before_holdback = False
         self._audited = False
+        self._restorer = masked.restorer() if masked is not None else None
 
     def __aiter__(self) -> "GuardedStream":
         return self
 
     async def __anext__(self) -> str:
+        if self._restorer is None:
+            return await self._next()
+        # After the guard, for the same reason as in `post_process`.
+        while True:
+            try:
+                text = self._restorer.feed(await self._next())
+            except StopAsyncIteration:
+                text = "" if self.blocked else self._restorer.finish()
+                if not text:
+                    raise
+            if text:
+                return text
+
+    async def _next(self) -> str:
         if self._forbidden is None:
             # Resolved once, on the first pull, because the resolver may be
             # async and __init__ cannot await.
@@ -954,6 +970,7 @@ class SecurityPipeline:
         holdback_chars: int = DEFAULT_HOLDBACK_CHARS,
         principal: str | None = None,
         min_chunk_chars: int = DEFAULT_MIN_CHUNK_CHARS,
+        masked: Masked | None = None,
     ) -> "GuardedStream":
         """Wrap a token stream so it is scanned while it is still arriving.
 
@@ -967,10 +984,13 @@ class SecurityPipeline:
         refusal as a final chunk, because appending it would leave the
         offending text above it on screen. Replacing the message is the
         caller's job and there is no way for this to do it for them.
+
+        With the `masked` that `mask` returned, the personal data is put back
+        into what comes out.
         """
         return GuardedStream(
             self, source, holdback_chars=holdback_chars, principal=principal,
-            min_chunk_chars=min_chunk_chars,
+            min_chunk_chars=min_chunk_chars, masked=masked,
         )
 
     async def _scan_tool_result(
