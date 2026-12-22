@@ -7,6 +7,8 @@ that pre-1.0 minor releases may include breaking changes, called out below.
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-22
+
 ### Added
 
 - **Local models for any language**, behind the new `models` extra:
@@ -16,15 +18,14 @@ that pre-1.0 minor releases may include breaking changes, called out below.
   if they do not work on its processor.
 - `Entity` and `EntityRecognizer`, the interface for anything that can say
   where personal data is in a text.
-
 - **Reversible masking of personal data.** `SecurityPipeline(masking=Masking(...))`
   and `await pipeline.mask([...])` replace names, addresses, account numbers
   and credentials with placeholders such as `<PERSON_1>` before the model sees
   them; `post_process(reply, masked=masked)` puts them back after the answer
   has been checked, and never inside a link. `guard_stream(..., masked=masked)`
   does the same for a stream, and LangChain's `GuardedChatModel` for the whole
-  conversation. If the text cannot be checked,
-  `MaskingUnavailable` is raised and nothing is sent. See `docs/masking.md`.
+  conversation. If the text cannot be checked, `MaskingUnavailable` is raised
+  and nothing is sent. See `docs/masking.md`.
 - `RedisPlaceholderStore`, behind the `redis-masking` extra, for when the
   process that puts the data back is not the one that masked it. Encrypted,
   with an expiry.
@@ -33,9 +34,9 @@ that pre-1.0 minor releases may include breaking changes, called out below.
   one does not answer, a document that would have been accepted is quarantined
   with the reason `detector_unavailable`; `unchecked_documents()` lists these,
   apart from the review queue, to be ingested again. One already accepted and
-  unchanged stays accepted. If you have enforcing
-  detectors, expect ingestion to take longer and to hold back more. The
-  `ingest` audit event has a new `detectors` field.
+  unchanged stays accepted. If you have enforcing detectors, expect ingestion
+  to take longer and to hold back more. The `ingest` audit event has a new
+  `detectors` field.
 - Metrics: `masking_errors_total`, and `findings_total` with `stage="masking"`.
 - Audit: a `masking` event with how many values of each category, never which.
   `AUDIT_SCHEMA_VERSION` is now 7.
@@ -54,7 +55,6 @@ that pre-1.0 minor releases may include breaking changes, called out below.
   `BackendUnavailable`. It now does as `ingest_document`.
 - The documentation of `GuardedChatModel` said that `bind_tools` and
   `with_structured_output` work. They do not.
-
 - The OpenTelemetry example in `PythonLoggingAuditLogger` imported
   `LoggingHandler` from a module that does not have it.
 
@@ -648,5 +648,6 @@ PostgreSQL and MySQL stores and tested against all three real backends.
   matched secrets as having been logged/forwarded unredacted, and rotate
   them.
 
+[0.4.0]: https://github.com/matteocacciola/llm-security-pipeline/releases/tag/v0.4.0
 [0.3.1]: https://github.com/matteocacciola/llm-security-pipeline/releases/tag/v0.3.1
 [0.3.0]: https://github.com/matteocacciola/llm-security-pipeline/releases/tag/v0.3.0
