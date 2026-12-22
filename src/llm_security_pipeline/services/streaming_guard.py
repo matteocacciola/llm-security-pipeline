@@ -36,6 +36,12 @@ what the emitted tail in the scan window is for — and reports
 from a clean block and must not be logged as one. Set `holdback_chars`
 above the longest credential your patterns can match and this does not
 arise; the default of 256 clears every pattern shipped with the library.
+PII and suspicious links longer than the hold-back do not block: they are
+removed from the first character still held, and reported the same way.
+
+URLs have no maximum length, so for them no hold-back would be enough. A
+link destination, image or fetching tag that has been opened and not yet
+closed is therefore held whole until it closes.
 
 --- 3. A verdict on a prefix is not a verdict ------------------------------
 
@@ -51,13 +57,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .exfil_guard import ExfilGuard, URLFinding
+from .exfil_guard import ExfilGuard, URLFinding, _neutralize
 from .output_guard import (
     DEFAULT_MAX_SCAN_CHARS,
     OVERSIZED_OUTPUT_PLACEHOLDER,
     OutputGuard,
     OutputScanResult,
-    _apply_spans,
+    _redactor,
     _Span,
     _tokenize,
     distinctive_tokens,
@@ -195,6 +201,8 @@ class StreamingOutputGuard:
         # buffered one; see system_prompt_overlap.
         self._sys_tokens = distinctive_tokens(system_prompt) if system_prompt else set()
 
+        self._image_labels: set[str] = set()
+
         self._finished = False
         self._blocked = False
         self._pii_categories: set[str] = set()
@@ -230,7 +238,9 @@ class StreamingOutputGuard:
         if self._finished:
             raise RuntimeError("StreamingOutputGuard.feed() called after finish().")
         if not chunk:
-            return StreamDelta(system_prompt_overlap_score=self._overlap)
+            return StreamDelta(
+                system_prompt_overlap_score=self._overlap, leaked_before_holdback=self._leaked,
+            )
 
         self._raw.append(chunk)
         self._raw_len += len(chunk)
@@ -302,7 +312,14 @@ class StreamingOutputGuard:
 
         secret_spans = self.output_guard._secret_spans(window, self.forbidden_literals)
         pii_spans = self.output_guard._pii_spans(window) if self.redact_pii else []
-        url_findings = self.exfil_guard.find_urls(window) if self.exfil_guard is not None else []
+        url_findings: list[URLFinding] = []
+        if self.exfil_guard is not None:
+            # A reference image and the definition it points to can be a
+            # whole response apart, so the labels outlive the window.
+            self._image_labels |= self.exfil_guard.image_labels(window)
+            url_findings = self.exfil_guard.with_image_labels(
+                window, self.exfil_guard.find_urls(window), self._image_labels,
+            )
 
         # Anything that ends inside the already-emitted tail was dealt with
         # on an earlier pass; re-reporting it would double-count.
@@ -317,7 +334,12 @@ class StreamingOutputGuard:
             straddles = any(s.start < offset for s in secret_spans)
             return self._block("secret", straddles=straddles)
 
-        blocking_urls = [f for f in url_findings if f.severity == "block"]
+        # A URL that reaches the end of the window may still be growing, and
+        # half a host is on nobody's allowlist: it is held, not judged.
+        blocking_urls = [
+            f for f in url_findings
+            if f.severity == "block" and (final or f.span[1] < len(window))
+        ]
         if blocking_urls:
             self._exfil_reasons.update(r for f in blocking_urls for r in f.reasons)
             return self._block(
@@ -350,30 +372,34 @@ class StreamingOutputGuard:
         cut = len(window) if final else max(offset, len(window) - self.holdback_chars)
 
         # Never cut through the middle of a finding: half of a redaction is
-        # a leak of the other half.
-        for start, end in [(s.start, s.end) for s in pii_spans] + [f.span for f in url_findings]:
+        # a leak of the other half. Right to left, because moving the cut to
+        # the start of one finding can put it inside another that overlaps
+        # it and starts earlier.
+        findings = [(s.start, s.end) for s in pii_spans] + [
+            # Ending where the window does, it may not have ended yet.
+            (f.span[0], f.span[1] + (not final and f.span[1] == len(window)))
+            for f in url_findings
+        ]
+        if self.exfil_guard is not None and not final:
+            # A URL construct that has not closed yet is held whole, however
+            # long: only once closed is it a finding, and by then a payload
+            # longer than the window would have pushed its opening out of it.
+            opened = self.exfil_guard.open_construct(window)
+            if opened is not None:
+                findings.append((opened, len(window) + 1))
+        for start, end in sorted(findings, reverse=True):
             if start < cut < end:
                 cut = start
 
         if cut <= offset:
-            return StreamDelta(system_prompt_overlap_score=self._overlap)
+            return StreamDelta(
+                system_prompt_overlap_score=self._overlap, leaked_before_holdback=self._leaked,
+            )
 
-        emitted_window = window[offset:cut]
-        spans_in_emitted = [
-            _Span(s.start - offset, s.end - offset, s.category, s.priority)
-            for s in pii_spans
-            if s.end <= cut
-        ]
-        text = _apply_spans(emitted_window, spans_in_emitted)
-
-        if self.exfil_guard is not None:
-            neutralizable = [f for f in url_findings if f.suspicious and f.span[1] <= cut]
-            if neutralizable:
-                # Re-scan the cleared slice rather than reusing window
-                # offsets: neutralization rewrites the text, and mapping
-                # spans across a rewrite that has already happened once
-                # (the PII redaction above) is how off-by-one leaks happen.
-                text = self.exfil_guard.scan(text).neutralized_text
+        # One pass over the window for both kinds of finding, as in the
+        # buffered path. One whose front is already gone is removed from the
+        # first character that is still here.
+        text = _neutralize(window, url_findings, _redactor(window, pii_spans), offset, cut)
 
         # A finding that starts before the emission boundary was already
         # partly sent: it is redacted from here on, but the front of it is
@@ -407,7 +433,7 @@ class StreamingOutputGuard:
         self._replacement = replacement
         # Straddling only matters if something was actually emitted; on the
         # first chunk the tail is empty and nothing has leaked.
-        self._leaked = straddles and self._emitted_len > 0
+        self._leaked = self._leaked or (straddles and self._emitted_len > 0)
         self._buffer = ""
         return self._block_delta(reason, replacement)
 

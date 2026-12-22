@@ -44,12 +44,13 @@ Tests live in `tests/` and run with pytest (`asyncio_mode = "auto"`, see
   Covers patterns with zero, one and two capture groups (`findall` reports
   groups rather than whole matches, which used to let every occurrence
   after the first through unredacted), repeated matches, and findings that
-  overlap each other.
+  overlap each other, wholly or in part.
 - `test_properties.py` – Hypothesis over the parsers that read untrusted
   input (`from_str`, the sanitizer, the hidden-text and encoded-payload
   finders, the output guard) asserting they never raise anything but their
   documented error, and the property that matters most for streaming: for
-  any text and any chunking, the streamed result equals the buffered one.
+  any text and any chunking, the streamed result equals the buffered one,
+  including text assembled from pieces of overlapping findings and URLs.
 - `test_session_additions.py` – canary, detector cache, per-detector
   breakers, the detector evaluator, audit `schema_version`, and
   `PipelineConfig` round-trips and refusals.

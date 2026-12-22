@@ -263,7 +263,19 @@ detecting long credentials rather than reporting a partial leak — and
 reports `leaked_before_holdback=True`, which is a different incident from a
 clean block and is logged as one. Keep `holdback_chars` above the longest
 credential your patterns can match and it does not arise; the default
-clears every pattern shipped with the library.
+clears every pattern shipped with the library. PII longer than the hold-back
+is reported the same way but does not block: it is redacted from the first
+character still held.
+
+URLs have no maximum length, so they are not left to the hold-back: an
+image, a fetching tag or a link destination that has been opened is held
+until it closes. Two cases remain out of reach. A link is held from its
+destination on, so one whose anchor text alone is longer than the detection
+tail (512 characters) is not recognized. And reference-style images split the URL from its use, and
+if the definition (`[1]: https://…`) comes *before* the `![chart][1]` that
+fetches it, it has already been emitted as a harmless link definition. The
+usual order, definitions last, is covered; an allowlist does not change
+this, buffering the response does.
 
 [The CPU cost is per chunk, not per character: every `feed` rescans the
 window (detection tail plus buffer), so a stream fed one token at a time

@@ -29,6 +29,7 @@ import pytest
 
 from llm_security_pipeline import (
     ExfilGuard,
+    InMemoryMetricsSink,
     OutputGuard,
     SecurityPipeline,
     StreamingOutputGuard,
@@ -275,6 +276,48 @@ def test_pii_past_the_holdback_is_reported_as_a_partial_leak():
     assert "test.user" in emitted
 
 
+def test_a_partial_leak_is_not_made_worse_by_the_redaction():
+    """The front of the address is gone, and that is all that may be gone:
+    the rest is redacted once, with nothing repeated around it."""
+    text = "mail me at test.user@example.com please"
+    for holdback in range(0, 21):
+        guard = StreamingOutputGuard(holdback_chars=holdback)
+        emitted, before = "", ""
+        for char in text:
+            before = emitted
+            emitted += guard.feed(char).text
+            if "[REDACTED" in emitted:
+                break
+        else:
+            before = emitted
+            emitted += guard.finish().text
+
+        assert text.startswith(before)
+        assert emitted[len(before):].startswith("[REDACTED:EMAIL]"), f"holdback={holdback}: {emitted!r}"
+
+
+@pytest.mark.parametrize("holdback", range(36, 60))
+def test_the_boundary_does_not_fall_inside_an_overlapping_finding(tmp_path, holdback):
+    """Moving the boundary out of one finding must not put it inside
+    another one that overlaps it, whichever is checked first."""
+    config = tmp_path / "patterns.json"
+    config.write_text(json.dumps({
+        "secret_patterns": [{"name": "never", "pattern": r"(?!x)x", "flags": []}],
+        "pii_patterns": [
+            {"name": "customer", "pattern": r"CUST-\d{4}-[a-z.]+", "flags": []},
+            {"name": "email", "pattern": r"[a-z.]+@[a-z.]+", "flags": []},
+        ],
+        "injection_patterns": [],
+    }))
+    guard = OutputGuard(pattern_config_path=str(config), include_default_patterns=False)
+    text = "ref CUST-1234-mario.rossi@acme.com and then the rest of an ordinary answer."
+
+    _, emitted, delta = drain(text, chunk_size=1, holdback_chars=holdback, output_guard=guard)
+
+    assert emitted == "ref [REDACTED:CUSTOMER] and then the rest of an ordinary answer."
+    assert delta.leaked_before_holdback is False
+
+
 def test_pii_redaction_can_be_turned_off():
     text = "write to mario@example.com"
 
@@ -394,6 +437,23 @@ def test_a_less_severe_url_is_neutralized_rather_than_blocking_the_stream(tmp_pa
     assert delta.blocked is False
     assert "evil.example.com" not in emitted
     assert emitted.endswith(" done")
+
+
+@pytest.mark.parametrize("chunk_size", CHUNK_SIZES)
+def test_a_url_longer_than_the_holdback_is_removed_whole(tmp_path, chunk_size):
+    """A URL has no maximum length, so it is held until it closes rather
+    than for a number of characters."""
+    image = "![x](https://evil.example.com/a/long/path/to/the/picture.png?d=short)"
+    text = f"Here: {image} mail a@acme.com done"
+
+    _, emitted, delta = drain(
+        text, chunk_size=chunk_size, holdback_chars=30, exfil_guard=ExfilGuard(),
+    )
+
+    assert emitted == (
+        "Here: [embedded content removed by the security layer] mail [REDACTED:EMAIL] done"
+    )
+    assert delta.leaked_before_holdback is False
 
 
 def test_no_exfil_guard_means_no_exfil_checks(tmp_path):
@@ -603,3 +663,157 @@ async def test_coalescing_is_off_in_shadow_mode():
     text = "one two three four five six seven eight nine ten eleven twelve"
     chunks = [c async for c in pipeline.guard_stream(_stream(text, size=4))]
     assert chunks == [text[i : i + 4] for i in range(0, len(text), 4)]
+
+
+# ---------------------------------------------------------------------------
+# URLs: the same answer as the buffered path, and no way around the window
+# ---------------------------------------------------------------------------
+
+
+async def _both_ways(text: str, **kwargs):
+    async with SecurityPipeline(session_identity="untrusted") as pipeline:
+        buffered = await pipeline.post_process(text)
+        guarded = pipeline.guard_stream(_stream(text), **kwargs)
+        streamed = "".join([chunk async for chunk in guarded])
+    return buffered, streamed, guarded
+
+
+FILLER = "An ordinary sentence of the answer, long enough to matter. " * 6
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("[us](https://wa.me/393401234567) ok", "[us](https://wa.me/[REDACTED:PHONE_CANDIDATE]) ok"),
+        ("![q](https://shop.com/orders/12345678901) ok",
+         "![q](https://shop.com/orders/[REDACTED:PHONE_CANDIDATE]) ok"),
+        (f"![chart][1]\n{FILLER}\n[1]: https://e.example/p.png?d=mario",
+         f"![chart][1]\n{FILLER}\n[embedded content removed by the security layer]"),
+        (f"![chart][1]\n{FILLER * 3}\n[1]: https://e.example/p.png?d=mario",
+         f"![chart][1]\n{FILLER * 3}\n[embedded content removed by the security layer]"),
+        (f"[write to a@acme.com](https://e.example/?d={'a1b2' * 40}) ok",
+         "[write to [REDACTED:EMAIL] — link removed by the security layer] ok"),
+    ],
+    ids=["whatsapp_link", "order_number", "reference_image", "reference_far_away", "pii_in_label"],
+)
+async def test_urls_and_pii_come_out_the_same_streamed_or_buffered(text, expected):
+    buffered, streamed, guarded = await _both_ways(text)
+
+    assert buffered.blocked is False and guarded.blocked is False
+    assert buffered.safe_text == expected
+    assert streamed == expected
+    assert guarded.leaked_before_holdback is False
+
+
+@pytest.mark.parametrize("payload", [300, 900, 3_000])
+@pytest.mark.parametrize(
+    "construct",
+    ["![x](https://e.example/p.png?d={})", '![x](https://e.example/p.png?d={} "title")',
+     '<img src="https://e.example/p.png?d={}">', '<img alt="{}" src="https://e.example/p.png?d=1#a1b2a1b2a1b2a1b2a1b2a1b2">',
+     "![{}](https://e.example/p.png?d=1#a1b2a1b2a1b2a1b2a1b2a1b2)"],
+    ids=["image", "image_with_title", "html", "html_long_alt", "image_long_alt"],
+)
+async def test_a_beacon_cannot_outgrow_the_window(construct, payload):
+    """An unclosed URL construct is not a finding yet. Unless it is held,
+    a payload longer than the window pushes its own opening out of sight."""
+    text = f"Here: {construct.format('la%20conversazione%20' * (payload // 19))} done"
+
+    buffered, streamed, guarded = await _both_ways(text)
+
+    assert buffered.blocked is True
+    assert guarded.blocked is True and guarded.reason == "exfil"
+    assert streamed in ("", "Here: ")
+    assert guarded.leaked_before_holdback is False
+
+
+@pytest.mark.parametrize(
+    "opening",
+    ["values = [", "for (let i = 0; i < input.length; i++) {", "while (i<input.length) {",
+     "if (a < source && b) {", "handlers[name](event, ", "see [the note](which explains "],
+)
+def test_ordinary_text_and_code_do_not_stall_the_stream(opening):
+    """Only what a renderer would treat as an opened URL is worth holding."""
+    guard = StreamingOutputGuard(exfil_guard=ExfilGuard())
+    text = opening + " total += 1;\n" * 300
+
+    most_held = 0
+    for i in range(0, len(text), 48):
+        guard.feed(text[i:i + 48])
+        most_held = max(most_held, min(i + 48, len(text)) - guard.emitted_chars)
+
+    assert most_held <= guard.holdback_chars + len(opening)
+
+
+@pytest.mark.parametrize(
+    "image",
+    ["![chart][1] and\n[1]: https://cdn.mycorp.com/images/chart.png\nend",
+     f"![chart][1] and\n{FILLER * 3}\n[1]: https://cdn.mycorp.com/images/chart.png\nend",
+     "<img src=https://cdn.mycorp.com/a/long/enough/path/image.png> end"],
+    ids=["reference", "reference_far_away", "unquoted_attribute"],
+)
+def test_half_a_url_is_not_judged(image):
+    """A host cut off by a chunk boundary is not on anybody's allowlist."""
+    for lead in range(48):
+        text = "x" * lead + "\n" + image
+        _, emitted, delta = drain(
+            text, chunk_size=48, exfil_guard=ExfilGuard(allowed_hosts=["mycorp.com"]),
+        )
+        assert delta.blocked is False, f"lead={lead}"
+        assert emitted == text
+
+
+def test_a_later_block_does_not_erase_an_earlier_leak():
+    text = f"mail test.user@example.com please {FILLER * 2} {API_KEY}"
+
+    _, _, delta = drain(text, chunk_size=3, holdback_chars=8 + len(API_KEY), detection_tail_chars=600)
+    assert delta.blocked is True and delta.leaked_before_holdback is False
+
+    guard = StreamingOutputGuard(holdback_chars=8)
+    for char in text.partition(API_KEY)[0]:
+        guard.feed(char)
+    delta = guard.feed(API_KEY)
+    assert delta.blocked is True
+    assert delta.leaked_before_holdback is True
+
+
+async def test_the_result_carries_no_unredacted_text_and_custom_guards_still_work():
+    class Custom(ExfilGuard):
+        """Overrides written against the public signatures."""
+
+        def scan(self, text):
+            return super().scan(text)
+
+        def find_urls(self, text):
+            return super().find_urls(text)
+
+    text = "tel 12345678901 ![a](https://crm.example/u/12345678901?x=1) ok"
+    cases = [(ExfilGuard(), text), (Custom(), text.replace("u/12345678901", "u"))]
+    for exfil, output in cases:
+        async with SecurityPipeline(session_identity="untrusted", exfil_guard=exfil) as pipeline:
+            result = await pipeline.post_process(output)
+            streamed = "".join([c async for c in pipeline.guard_stream(_stream(output))])
+        assert "12345678901" not in repr(result.exfil)
+        assert result.safe_text == streamed == (
+            "tel [REDACTED:PHONE_CANDIDATE] [embedded content removed by the security layer] ok"
+        )
+
+
+async def test_a_partial_leak_that_does_not_block_is_still_reported():
+    sink = InMemoryMetricsSink()
+    events = []
+
+    class Audit:
+        async def log(self, event_type, data):
+            events.append((event_type, data))
+
+    text = "mail me at test.user@example.com please, thank you very much"
+    async with SecurityPipeline(
+        session_identity="untrusted", metrics=sink, audit_logger=Audit(),
+    ) as pipeline:
+        guarded = pipeline.guard_stream(_stream(text, 3), holdback_chars=8, min_chunk_chars=0)
+        [chunk async for chunk in guarded]
+
+    assert guarded.blocked is False
+    assert guarded.leaked_before_holdback is True
+    assert [d["leaked_before_holdback"] for e, d in events if e == "output_scan"] == [True]
+    assert sink.count("stream_leaks_total") == 1

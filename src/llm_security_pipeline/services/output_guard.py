@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Iterable
+from bisect import bisect_right
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from ..config_loader import PatternRegistry
@@ -60,7 +61,7 @@ _PHONE_RE = re.compile(r"(\+?\d{1,3}[\s.-]?)?(\(?\d{2,4}\)?[\s.-]?){2,4}\d{2,4}"
 # first; and the same literal appearing twice is replaced twice even when
 # only one occurrence was a match. Findings are therefore carried as
 # (start, end, category) spans from the moment they are found, and applied
-# in one right-to-left pass so earlier offsets stay valid.
+# in one pass over the original text, so every offset stays valid.
 
 
 @dataclass(frozen=True)
@@ -68,9 +69,9 @@ class _Span:
     start: int
     end: int
     category: str
-    # Lower wins when two spans cover exactly the same range. Secrets are
-    # given priority 0 and PII 1, so a value matched by both is labelled
-    # with the more urgent of the two in the audit log.
+    # Lower wins the label when spans overlap. Secrets are given priority 0
+    # and PII 1, so text matched by both is labelled with the more urgent of
+    # the two.
     priority: int = 0
 
     @property
@@ -79,27 +80,54 @@ class _Span:
 
 
 def _resolve_overlaps(spans: list[_Span]) -> list[_Span]:
-    """Keep the longest span where two overlap, dropping the shorter one.
+    """Merge spans that overlap into one covering all of them.
 
-    Redacting the widest match is the conservative choice: the narrower
-    finding is contained in it, so nothing that was detected survives.
+    Findings can overlap without either containing the other, so keeping
+    just one of them would leave part of the other in the text. The merged
+    span is labelled after the most urgent finding in it, and after the
+    longest among equally urgent ones.
     """
-    ordered = sorted(spans, key=lambda s: (s.start, -s.length, s.priority, s.category))
-    kept: list[_Span] = []
-    for span in ordered:
-        if kept and span.start < kept[-1].end:
-            if span.length > kept[-1].length:
-                kept[-1] = span
-            continue
-        kept.append(span)
-    return kept
+    groups: list[list[_Span]] = []
+    end = 0
+    for span in sorted(spans, key=lambda s: s.start):
+        if groups and span.start < end:
+            groups[-1].append(span)
+            end = max(end, span.end)
+        else:
+            groups.append([span])
+            end = span.end
+    merged: list[_Span] = []
+    for group in groups:
+        label = min(group, key=lambda s: (s.priority, -s.length, s.category))
+        merged.append(
+            _Span(group[0].start, max(s.end for s in group), label.category, label.priority)
+        )
+    return merged
+
+
+def _redactor(text: str, spans: list[_Span]) -> Callable[[int, int], str]:
+    """A function returning any slice of `text`, redacted. A finding that
+    reaches past the slice is redacted for the part that lies inside it."""
+    merged = _resolve_overlaps(spans)
+    ends = [s.end for s in merged]
+
+    def redact(begin: int, end: int) -> str:
+        out: list[str] = []
+        position = begin
+        for span in merged[bisect_right(ends, begin):]:
+            if span.start >= end:
+                break
+            out.append(text[position:max(position, span.start)])
+            out.append(f"[REDACTED:{span.category.upper()}]")
+            position = min(end, span.end)
+        out.append(text[position:end])
+        return "".join(out)
+
+    return redact
 
 
 def _apply_spans(text: str, spans: list[_Span]) -> str:
-    out = text
-    for span in sorted(_resolve_overlaps(spans), key=lambda s: s.start, reverse=True):
-        out = f"{out[:span.start]}[REDACTED:{span.category.upper()}]{out[span.end:]}"
-    return out
+    return _redactor(text, spans)(0, len(text))
 
 
 def _spans_to_findings(text: str, spans: list[_Span]) -> dict[str, list[str]]:
@@ -209,6 +237,9 @@ class OutputScanResult:
     # indistinguishable from a clean one, and letting unscanned text through
     # is exactly the thing this guard exists to prevent.
     oversized: bool = False
+    # Where the findings are in `original_text`, for the URL pass that
+    # follows this one. None when the text was not scanned.
+    _spans: list[_Span] | None = field(default=None, repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------
@@ -393,9 +424,9 @@ class OutputGuard:
         """Redact findings expressed as literals.
 
         Kept for callers that hold a findings dict rather than spans.
-        Occurrences are resolved by position and the longest match wins on
-        overlap, so a finding contained inside a longer one can no longer
-        corrupt it depending on dict iteration order. `OutputGuard.scan`
+        Occurrences are resolved by position and overlapping ones are
+        redacted as one, labelled after the longest, so the result does not
+        depend on dict iteration order. `OutputGuard.scan`
         does not go through here — it redacts from the spans it already
         has, which is exact.
         """
@@ -447,6 +478,7 @@ class OutputGuard:
             pii_findings=_spans_to_findings(text, pii_spans),
             system_prompt_overlap_score=overlap,
             blocked=blocked,
+            _spans=secret_spans + pii_spans,
         )
 
 

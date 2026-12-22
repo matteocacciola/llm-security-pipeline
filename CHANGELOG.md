@@ -22,6 +22,40 @@ that pre-1.0 minor releases may include breaking changes, called out below.
   request.
 - **`health()` closed an open breaker by reading it** once the recovery
   period was over. Reading the state no longer changes it.
+- **Findings that overlap only in part were not fully redacted.** The longer
+  one was redacted and the rest of the other reached the user. Overlapping
+  findings are now redacted as one, labelled after the secret among them if
+  there is one, otherwise after the longest.
+- **Streaming could emit part of a finding that another one overlaps**, by
+  moving the emission boundary out of one and into the other.
+- **Streaming repeated raw text when a finding outgrew the hold-back**, just
+  before its redaction.
+- **A long enough URL passed through a stream unchecked.** Past the
+  detection window its opening was no longer in sight when it closed. A
+  link destination, image or fetching tag is now held until it closes,
+  whatever its length, and so no longer leaks its front either.
+- **With `exfil_allowed_hosts`, streaming could block an allowed image** whose
+  host had only partly arrived. A URL is now judged once it is complete.
+- **Streamed and buffered responses could treat the same URL differently**
+  when it contained PII, or when a reference image was defined far from its
+  use. Both now classify URLs as the model wrote them. In buffered responses
+  this also ends a false positive: the redaction placeholder itself looked
+  like an encoded payload, so a WhatsApp link lost its destination and an
+  image with an order number in its path blocked the response. The other
+  way round, personal data long enough to be a payload now counts as one: an
+  image with a long email address in its path blocks a buffered response, as
+  it already did a streamed one. The address of a `mailto:` link does not.
+- **Brackets in the text of a link or image hid its URL** from `ExfilGuard`:
+  `[![logo](a.png)](url)`, `[see [1]](url)` and `![a \] b](url)` were not
+  checked.
+- **`generic_high_entropy_secret` depended on the rest of the line.** A
+  lowercase hash blocked the response only if a capital letter came after it,
+  and a stream could decide differently from a buffered response. The capital
+  and the digit must now be in the token itself.
+- **Nested suspicious URLs** damaged the text after them when neutralized.
+- **A partial leak that did not block was not reported.**
+  `leaked_before_holdback` in the audit event and `stream_leaks_total` now
+  include PII whose front was emitted before it was recognized.
 
 ## [0.3.0] — 2026-09-04
 

@@ -29,7 +29,7 @@
     },
     {
       "name": "generic_high_entropy_secret",
-      "pattern": "\\b(?=[A-Za-z0-9+/=]{32,}\\b)(?=.*[A-Z])(?=.*[0-9])[A-Za-z0-9+/=]{32,}\\b",
+      "pattern": "\\b(?=[A-Za-z0-9+/=]{32,}\\b)(?=[a-z0-9+/=]*[A-Z])(?=[A-Za-z+/=]*[0-9])[A-Za-z0-9+/=]{32,}\\b",
       "flags": []
     }
   ],

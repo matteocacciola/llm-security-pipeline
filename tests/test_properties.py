@@ -16,6 +16,7 @@ These run with a modest example budget so CI stays fast; raise
 
 from __future__ import annotations
 
+import re
 import secrets
 
 from hypothesis import given, settings
@@ -23,12 +24,16 @@ from hypothesis import strategies as st
 
 from llm_security_pipeline import (
     CapabilityToken,
+    ExfilGuard,
     OutputGuard,
     Sanitizer,
     ScopeError,
     ScopeGuard,
     StreamingOutputGuard,
 )
+from llm_security_pipeline.config_loader import PatternRegistry
+from llm_security_pipeline.pipeline import _scan_output
+from llm_security_pipeline.services.output_guard import _apply_spans, _Span
 from llm_security_pipeline.services.sanitizer import find_encoded_payloads, find_hidden_text
 
 BUDGET = settings(max_examples=150, deadline=None)
@@ -118,6 +123,20 @@ def test_the_output_guard_never_raises_and_never_leaves_a_finding(text):
                 assert literal not in result.redacted_text or literal == ""
 
 
+@BUDGET
+@given(st.lists(st.tuples(st.integers(0, 39), st.integers(1, 20), st.integers(0, 1)), max_size=8))
+def test_redaction_removes_every_covered_character_and_nothing_else(raw):
+    """Whatever the spans do to each other: nest, chain, tie or touch."""
+    text = "".join(chr(0x4E00 + i) for i in range(40))   # every character unique
+    spans = [_Span(a, min(40, a + n), f"c{i}", p) for i, (a, n, p) in enumerate(raw)]
+    covered = {text[i] for s in spans for i in range(s.start, s.end)}
+
+    redacted = _apply_spans(text, spans)
+
+    survivors = [c for c in redacted if c in text]
+    assert survivors == [c for c in text if c not in covered]
+
+
 # ---------------------------------------------------------------------------
 # Streaming gives the same answer as buffering, whatever the chunking
 # ---------------------------------------------------------------------------
@@ -160,6 +179,39 @@ def test_streaming_matches_buffered_for_any_chunking(case):
     assert blocked == buffered.blocked
     if not blocked:
         assert "".join(emitted) == buffered.redacted_text
+
+
+FRAGMENTS = st.sampled_from([
+    " ", ", ", "ciao ", "mario", ".", "@", "acme.com", "CUST-1234-", "+39 340 1234567",
+    "4111 1111 1111 1111", "https://acme.com/", "![x](https://e.example/p.png?d=1)", "[a](", ")",
+    "![x][1]", "\n[1]: https://e.example/p.png?d=1\n", "![b", "](", "12345678901", "RSSMRA85T10A562S",
+])
+
+
+@BUDGET
+@given(st.lists(FRAGMENTS, max_size=25), st.integers(1, 9))
+def test_streaming_matches_buffered_when_findings_overlap(parts, size):
+    """Random text almost never contains a finding, let alone two that
+    overlap; this is made of their pieces."""
+    text = "".join(parts)
+    registry = PatternRegistry.load()
+    registry.pii_patterns["customer"] = re.compile(r"CUST-\d{4}-[a-z.]+")
+    output, exfil = OutputGuard(registry=registry), ExfilGuard()
+    # The two reference-image halves are only linked in the order use, then
+    # definition: see "reference-style images" in docs/guards.md.
+    if "[1]:" in text.partition("![x][1]")[0]:
+        return
+    guard = StreamingOutputGuard(output_guard=output, exfil_guard=exfil, holdback_chars=100)
+
+    emitted = "".join(guard.feed(text[i:i + size]).text for i in range(0, len(text), size))
+    final = guard.finish()
+
+    if final.leaked_before_holdback:
+        return
+    scan, urls = _scan_output(output, exfil, text, None, 0.35)
+    assert guard.blocked == (scan.blocked or urls.blocked)
+    if not guard.blocked:
+        assert emitted + final.text == urls.neutralized_text
 
 
 @BUDGET

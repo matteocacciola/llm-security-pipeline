@@ -44,8 +44,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
+from dataclasses import dataclass, field, replace
 from urllib.parse import unquote, urlsplit
 
 # ---------------------------------------------------------------------------
@@ -55,9 +55,24 @@ from urllib.parse import unquote, urlsplit
 # match falling inside its span, so the URL inside `![](...)` is reported
 # once as a markdown image rather than again as a bare URL.
 
-_MD_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]]*)\]\(\s*<?(?P<url>[^)\s<>]+)>?(?:\s+[^)]*)?\)")
-_MD_IMAGE_REF_RE = re.compile(r"!\[(?P<alt>[^\]]*)\]\[(?P<label>[^\]]+)\]")
-_MD_LINK_RE = re.compile(r"(?<!!)\[(?P<text>[^\]]*)\]\(\s*<?(?P<url>[^)\s<>]+)>?(?:\s+[^)]*)?\)")
+# What may stand between the brackets of a link or an image, up to one level
+# of nested brackets: without it, the image in `[![logo](a.png)](url)` or the
+# note in `[see [1]](url)` would hide the URL that follows. A nested link is
+# not text, though: it is the one that renders, so it must be matched in its
+# own right and not swallowed by what surrounds it. Each character can match
+# in one way only, so there is nothing to backtrack over.
+_BRACKETED = r"\[(?:\\[\s\S]|[^\[\]\\])*\]"
+_LINK_TEXT = r"(?:\\[\s\S]|(?<=!)" + _BRACKETED + r"|(?<!!)" + _BRACKETED + r"(?!\()|[^\[\]\\])*"
+_IMAGE_TEXT = r"(?:\\[\s\S]|" + _BRACKETED + r"(?!\()|[^\[\]\\])*"
+# Between the URL and the closing parenthesis: a quoted title, which may span
+# lines, or anything else on the same line (some renderers take a size there).
+# No further, or a parenthesis left open would swallow what comes after it.
+_AFTER_URL = r"(?:\s+(?:[\"'(][^)]*|[^)\n]*))?"
+_FETCH_TAGS = r"(?:img|image|iframe|embed|object|audio|video|source|track|script|link|input|body|meta)"
+
+_MD_IMAGE_RE = re.compile(r"!\[(?P<alt>" + _IMAGE_TEXT + r")\]\(\s*<?(?P<url>[^)\s<>]+)>?" + _AFTER_URL + r"\)")
+_MD_IMAGE_REF_RE = re.compile(r"!\[(?P<alt>" + _IMAGE_TEXT + r")\]\[(?P<label>[^\]]+)\]")
+_MD_LINK_RE = re.compile(r"(?<!!)\[(?P<text>" + _LINK_TEXT + r")\]\(\s*<?(?P<url>[^)\s<>]+)>?" + _AFTER_URL + r"\)")
 _MD_REF_DEF_RE = re.compile(
     r"^[ \t]*\[(?P<label>[^\]]+)\]:[ \t]*<?(?P<url>\S+?)>?[ \t]*$", re.MULTILINE
 )
@@ -65,7 +80,7 @@ _MD_REF_DEF_RE = re.compile(
 # list), so the three quoting forms are matched separately rather than with
 # one space-terminated pattern.
 _HTML_ATTR_RE = re.compile(
-    r"""<\s*(?P<tag>img|image|iframe|embed|object|audio|video|source|track|script|link|input|body|meta)\b"""
+    r"""<\s*(?P<tag>""" + _FETCH_TAGS + r""")\b"""
     r"""[^>]*?\b(?P<attr>src|href|data|srcset|poster|background|content)\s*=\s*"""
     r"""(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)'|(?P<uq>[^\s>]+))""",
     re.IGNORECASE,
@@ -73,6 +88,22 @@ _HTML_ATTR_RE = re.compile(
 _CSS_URL_RE = re.compile(r"url\(\s*['\"]?(?P<url>[^'\")]+?)['\"]?\s*\)", re.IGNORECASE)
 _AUTOLINK_RE = re.compile(r"<(?P<url>[a-zA-Z][a-zA-Z0-9+.-]*:[^>\s]+)>")
 _BARE_URL_RE = re.compile(r"(?<![\"'=(<\[])\b(?P<url>(?:https?|ftp)://[^\s<>\)\]\"']+)")
+
+# A construct still open at the end of the text: the URL patterns above only
+# recognize it once it closes. See ExfilGuard.open_construct. Stricter than
+# they are about tags, because holding text has a cost too: `i <
+# input.length` opens none.
+_OPEN_CONSTRUCT_RE = re.compile(
+    r"(?:"
+    r"!\[" + _IMAGE_TEXT + r"(?:\[[^\[\]]*)?\\?"                  # ![alt
+    r"|(?:!\[" + _IMAGE_TEXT + r"|(?<!!)\[" + _LINK_TEXT + r")"   # ![alt](url "title
+    r"\]\(\s*<?[^)\s<>]*>?" + _AFTER_URL +                       # [text](url "title
+    r"|<" + _FETCH_TAGS + r"(?:[\s/][^>]*)?"                     # <img ...
+    r"|url\(\s*['\"]?[^'\")]*['\"]?\s*"                          # url('...
+    r"|<[a-zA-Z][a-zA-Z0-9+.-]*:[^>\s]*"                         # <https://...
+    r")\Z",
+    re.IGNORECASE,
+)
 
 # Tags whose referenced resource is fetched on render, with no user action.
 _AUTO_FETCH_TAGS = {
@@ -190,6 +221,21 @@ class ExfilGuard:
 
     # -- extraction ------------------------------------------------------
 
+    @staticmethod
+    def image_labels(text: str) -> set[str]:
+        """Labels used by reference-style images: `![alt][label]`."""
+        return {m.group("label").lower() for m in _MD_IMAGE_REF_RE.finditer(text)}
+
+    @staticmethod
+    def open_construct(text: str) -> int | None:
+        """Where a URL construct that `text` leaves unclosed begins, if any.
+
+        For a caller that sees the text in pieces: until such a construct
+        closes it is not a finding, however long its URL already is.
+        """
+        match = _OPEN_CONSTRUCT_RE.search(text)
+        return match.start() if match else None
+
     def _raw_matches(self, text: str) -> list[tuple[str, str, bool, tuple[int, int]]]:
         """(url, channel, auto_fetch, span) for every URL-bearing construct,
         with later matches inside an earlier match's span discarded."""
@@ -197,10 +243,10 @@ class ExfilGuard:
 
         # Reference-style images resolve through a definition elsewhere in
         # the document, so the definition inherits the referencing use.
-        image_labels = {m.group("label").lower() for m in _MD_IMAGE_REF_RE.finditer(text)}
+        image_labels = self.image_labels(text)
 
-        for match in _MD_IMAGE_RE.finditer(text):
-            found.append((match.group("url"), "markdown_image", True, match.span()))
+        # Definitions first: brackets left open earlier in the text can make
+        # one look nested, but a line that defines a reference stands alone.
         for match in _MD_REF_DEF_RE.finditer(text):
             is_image = match.group("label").lower() in image_labels
             found.append((
@@ -209,6 +255,8 @@ class ExfilGuard:
                 is_image,
                 match.span(),
             ))
+        for match in _MD_IMAGE_RE.finditer(text):
+            found.append((match.group("url"), "markdown_image", True, match.span()))
         for match in _MD_LINK_RE.finditer(text):
             found.append((match.group("url"), "markdown_link", False, match.span()))
         for match in _HTML_ATTR_RE.finditer(text):
@@ -262,7 +310,8 @@ class ExfilGuard:
             reasons.append("off_allowlist")
 
         # Shape: is the URL carrying data rather than naming a resource?
-        segments = [seg for seg in parts.path.split("/") if seg]
+        # The path of a mailto: is the recipient, which reaches no host.
+        segments = [seg for seg in parts.path.split("/") if seg] if scheme != "mailto" else []
         query = parts.query
         fragment = parts.fragment
         if len(query) > self.policy.max_query_len:
@@ -309,11 +358,43 @@ class ExfilGuard:
             ))
         return findings
 
+    def with_image_labels(
+        self, text: str, findings: list[URLFinding], labels: Set[str],
+    ) -> list[URLFinding]:
+        """The findings of `text`, given that `labels` were used as
+        reference images in text that came before it."""
+        out = []
+        for finding in findings:
+            if finding.channel == "markdown_reference_link":
+                match = _MD_REF_DEF_RE.match(text, finding.span[0])
+                if match and match.group("label").lower() in labels:
+                    severity, reasons, _ = self._classify(finding.url, True)
+                    finding = replace(
+                        finding, channel="markdown_reference_image", auto_fetch=True,
+                        severity=severity, reasons=reasons,
+                    )
+            out.append(finding)
+        return out
+
     def scan(self, text: str) -> ExfilScanResult:
+        return self._scan(text)
+
+    def _scan(
+        self, text: str, redact: Callable[[int, int], str] | None = None,
+    ) -> ExfilScanResult:
+        """`redact(begin, end)` returns that slice of `text` as it may be
+        shown. The URLs are judged as written, and everything in the result
+        is as redacted, except that spans are positions in `text`."""
         findings = self.find_urls(text)
-        neutralized = _neutralize(text, findings)
+        neutralized = _neutralize(text, findings, redact)
+        if redact is not None:
+            shown = []
+            for finding in findings:
+                at = text.find(finding.url, *finding.span)
+                shown.append(replace(finding, url=redact(at, at + len(finding.url))))
+            findings = shown
         return ExfilScanResult(
-            original_text=text,
+            original_text=text if redact is None else redact(0, len(text)),
             neutralized_text=neutralized,
             findings=findings,
             blocked=any(f.severity == "block" for f in findings),
@@ -375,45 +456,70 @@ def _drop_nested(
     return kept
 
 
-def _neutralize(text: str, findings: list[URLFinding]) -> str:
-    """Remove suspicious URLs while keeping the surrounding message.
+def _neutralize(
+    text: str,
+    findings: list[URLFinding],
+    redact: Callable[[int, int], str] | None = None,
+    begin: int = 0,
+    end: int | None = None,
+) -> str:
+    """`text[begin:end]` without its suspicious URLs, the rest unchanged or
+    as `redact` returns it.
 
-    Replacement is by span, applied right-to-left so earlier spans stay
-    valid, and the whole construct goes — not just the URL inside it. A
-    markdown image with its `(url)` stripped is still an image node, and a
-    renderer given a relative or empty src can still issue a request.
+    The whole construct goes, not just the URL inside it. A markdown image
+    with its `(url)` stripped is still an image node, and a renderer given a
+    relative or empty src can still issue a request.
+
+    Findings can nest (an image inside a link, several URLs in one srcset),
+    so those that overlap are removed as one. One that starts before `begin`
+    is removed from there on.
     """
-    def placeholder(finding: URLFinding) -> str:
-        if finding.auto_fetch:
-            return "[embedded content removed by the security layer]"
-        # Click-required: keep the human-readable anchor text, drop the
-        # destination.
-        label = _link_label(original)
-        return f"[{label} — link removed by the security layer]" if label else \
-            "[link removed by the security layer]"
+    if redact is None:
+        def redact(a: int, b: int) -> str:
+            return text[a:b]
+    end = len(text) if end is None else end
 
-    suspicious = sorted(
-        (f for f in findings if f.suspicious), key=lambda f: f.span[0], reverse=True
-    )
-    out = text
-    seen_spans: set[tuple[int, int]] = set()
-    for finding in suspicious:
-        if finding.span in seen_spans:
+    groups: list[tuple[int, int, bool]] = []
+    for finding in sorted((f for f in findings if f.suspicious), key=lambda f: f.span):
+        start, stop = finding.span
+        if stop <= begin or start >= end:
             continue
-        seen_spans.add(finding.span)
-        start, end = finding.span
-        original = out[start:end]
+        if groups and start < groups[-1][1]:
+            first, last, auto_fetch = groups[-1]
+            groups[-1] = (first, max(last, stop), auto_fetch or finding.auto_fetch)
+        else:
+            groups.append((start, stop, finding.auto_fetch))
 
-        out = out[:start] + placeholder(finding) + out[end:]
-    return out
+    out: list[str] = []
+    position = begin
+    for start, stop, auto_fetch in groups:
+        out.append(redact(position, max(position, start)))
+        if auto_fetch:
+            out.append("[embedded content removed by the security layer]")
+        else:
+            # Click-required: keep the human-readable anchor text, drop the
+            # destination.
+            label = _link_label(text, start, stop) if start >= begin else None
+            shown = redact(*label).strip() if label else ""
+            out.append(
+                f"[{shown} — link removed by the security layer]" if shown
+                else "[link removed by the security layer]"
+            )
+        position = stop
+    out.append(redact(position, max(position, end)))
+    return "".join(out)
 
 
-_LABEL_RE = re.compile(r"^!?\[(?P<label>[^\]]*)\]")
+_LABEL_RE = re.compile(r"\[(?P<text>[^\[\]]*)\]")
 
 
-def _link_label(construct: str) -> str:
-    match = _LABEL_RE.match(construct)
-    return match.group("label").strip() if match else ""
+def _link_label(text: str, start: int, stop: int) -> tuple[int, int] | None:
+    """Where the anchor text of the construct at `start` is. None if it has
+    none, or if it is an image rather than words."""
+    match = _MD_LINK_RE.match(text, start, stop) or _LABEL_RE.match(text, start, stop)
+    if match is None or "![" in match.group("text"):
+        return None
+    return match.span("text")
 
 
 class ExfilAttemptBlocked(Exception):

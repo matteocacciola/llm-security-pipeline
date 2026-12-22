@@ -30,6 +30,7 @@ import json
 import pytest
 
 from llm_security_pipeline import OutputGuard
+from llm_security_pipeline.services.output_guard import _apply_spans, _Span
 
 
 def _guard(tmp_path, secret_patterns, pii_patterns=None):
@@ -103,6 +104,45 @@ def test_overlapping_findings_do_not_corrupt_each_other(tmp_path):
     assert result.redacted_text == "value [REDACTED:LONG_TOKEN] end"
     assert "abcdef" not in result.redacted_text
     assert "1234" not in result.redacted_text
+
+
+def test_partially_overlapping_findings_are_redacted_whole(tmp_path):
+    """Neither finding contains the other, so keeping only the longer one
+    would hand the user the rest of the shorter."""
+    guard = _guard(
+        tmp_path,
+        secret_patterns=[{"name": "never", "pattern": r"(?!x)x", "flags": []}],
+        pii_patterns=[
+            {"name": "customer", "pattern": r"CUST-\d{4}-[a-z.]+", "flags": []},
+            {"name": "email", "pattern": r"[a-z.]+@[a-z.]+", "flags": []},
+        ],
+    )
+
+    result = guard.scan("ref CUST-1234-mario.rossi@acme.com end")
+
+    assert result.redacted_text == "ref [REDACTED:CUSTOMER] end"
+    # The report still lists both findings, each as it was matched.
+    assert result.pii_findings == {
+        "customer": ["CUST-1234-mario.rossi"], "email": ["mario.rossi@acme.com"],
+    }
+
+
+def test_a_chain_of_overlaps_is_redacted_to_its_furthest_end():
+    """The last span of a chain is not necessarily the one that ends last."""
+    text = "abcdefghijklmnopqrstuvwxyz"
+    spans = [_Span(0, 5, "a"), _Span(3, 20, "b"), _Span(7, 12, "c"), _Span(15, 22, "d")]
+
+    assert _apply_spans(text, spans) == "[REDACTED:B]wxyz"
+
+
+def test_a_secret_names_the_redaction_even_when_the_pii_around_it_is_longer(tmp_path):
+    guard = _guard(
+        tmp_path,
+        secret_patterns=[{"name": "pin", "pattern": r"PIN\d{4}", "flags": []}],
+        pii_patterns=[{"name": "record", "pattern": r"record:[A-Za-z0-9-]+", "flags": []}],
+    )
+
+    assert guard.scan("see record:mario-PIN1234-rossi end").redacted_text == "see [REDACTED:PIN] end"
 
 
 def test_redact_helper_is_position_based(tmp_path):

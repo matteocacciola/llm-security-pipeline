@@ -109,3 +109,12 @@ def test_module_level_convenience_functions_delegate_to_default_guard():
 
     result = scan_output(secret_text)
     assert result.blocked is True
+
+def test_a_high_entropy_secret_is_judged_on_itself_not_on_the_rest_of_the_line():
+    """A lowercase digest is not a mixed-case key, whatever follows it."""
+    digest = "d41d8cd98f00b204e9800998ecf8427e"
+    key = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE"
+    guard = OutputGuard()
+
+    assert "generic_high_entropy_secret" not in guard.find_secrets(f"md5 {digest} (see README 2)")
+    assert guard.find_secrets(f"key {key} here")["generic_high_entropy_secret"] == [key]

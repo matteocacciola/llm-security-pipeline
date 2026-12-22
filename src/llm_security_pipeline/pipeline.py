@@ -107,7 +107,7 @@ from .services import (
     SessionLimits,
     RateLimitExceeded,
 )
-from .services.output_guard import Canary, clean_forbidden_literals
+from .services.output_guard import Canary, _redactor, clean_forbidden_literals
 from .services.scope_guard import DEFAULT_REVOCATION_TTL
 from .services.detectors import (
     DetectorEnsemble,
@@ -254,11 +254,19 @@ def _scan_output(
         text, system_prompt=system_prompt, overlap_threshold=overlap_threshold,
         forbidden_literals=forbidden_literals,
     )
-    # The side-channel scan runs over the REDACTED text: a secret the output
-    # guard has already replaced can no longer be smuggled out in a URL, and
-    # scanning the original would re-flag it.
-    exfil = exfil_guard.scan(result.redacted_text) if exfil_guard is not None else None
-    return result, exfil
+    if exfil_guard is None:
+        return result, None
+    # URLs are classified as the model wrote them, and redacted in the same
+    # pass that neutralizes them. Classifying the redacted text would judge
+    # the placeholders: "[REDACTED:PHONE_CANDIDATE]" in a path looks like an
+    # encoded payload. The streaming guard does the same, so the two agree.
+    if result._spans is not None and type(exfil_guard).scan is ExfilGuard.scan:
+        redact = _redactor(text, result._spans)
+        if redact(0, len(text)) == result.redacted_text:
+            return result, exfil_guard._scan(text, redact)
+    # Not scanned (oversized), or a subclass of either guard has its own
+    # idea of the result: the redacted text is then the one to work on.
+    return result, exfil_guard.scan(result.redacted_text)
 
 
 # ---------------------------------------------------------------------------
@@ -429,14 +437,16 @@ class GuardedStream:
         return delta.blocked and not self._shadow
 
     def _record(self, delta: StreamDelta) -> None:
-        if not delta.blocked:
-            return
-        self.would_block = True
-        self.reason = delta.reason
+        # Before anything else: PII and links are removed without blocking,
+        # and part of one may have been emitted all the same.
         # Meaningless in shadow mode, where the hold-back is off and
         # everything is emitted by design: it would be True on every
         # observation and stop distinguishing anything.
         self.leaked_before_holdback = delta.leaked_before_holdback and not self._shadow
+        if not delta.blocked:
+            return
+        self.would_block = True
+        self.reason = delta.reason
         if not self._shadow:
             self.blocked = True
             self.replacement_text = delta.replacement_text
@@ -1534,9 +1544,9 @@ class SecurityPipeline:
         loop = asyncio.get_running_loop()
         # Both scans are pure CPU (regex); offload only if the text is large
         # enough for that to matter (same rationale as pre_process). They go
-        # over together in one call: the exfil scan consumes the output
-        # guard's redacted text, so splitting them would mean two IPC round
-        # trips and a serialization of the same string twice.
+        # over together in one call: the exfil scan needs what the output
+        # guard found, so splitting them would mean two IPC round trips and
+        # a serialization of the same string twice.
         if len(model_output) >= self.large_input_offload_threshold_chars:
             result, exfil = await loop.run_in_executor(
                 self.process_executor,
