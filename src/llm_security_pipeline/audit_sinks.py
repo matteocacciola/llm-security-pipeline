@@ -114,12 +114,11 @@ class PythonLoggingAuditLogger(AuditLogger):
     stdlib logging to the OTel logs pipeline, so attaching it to the logger
     this uses sends every audit event where the application's other logs
     already go, with the same resource and trace correlation. The handler
-    lives in `opentelemetry-instrumentation-logging` (current) or, older
-    and now deprecated, in `opentelemetry.sdk._logs`; either works, the
-    mechanism is stdlib logging.
+    lives in `opentelemetry-instrumentation-logging`; older releases of
+    the SDK also had it in `opentelemetry.sdk._logs`.
 
         from opentelemetry.sdk._logs import LoggerProvider
-        from opentelemetry.instrumentation.logging import LoggingHandler  # or opentelemetry.sdk._logs
+        from opentelemetry.instrumentation.logging.handler import LoggingHandler
         provider = LoggerProvider(); ...add your exporter...
         logging.getLogger("llm_security_pipeline.audit").addHandler(
             LoggingHandler(logger_provider=provider)

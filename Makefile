@@ -25,9 +25,17 @@ lint: ## Run the lint and type-check gates (same as CI).
 	uv run ruff check .; \
 	uv run mypy
 
+# Advisories with no fixed release as of 2026-12-22. Remove each one as soon as
+# its fix is out.
+#   orjson: installed by langsmith, through the `langchain` extra; this library
+#   never calls it.
+AUDIT_IGNORE := PYSEC-2026-4403 PYSEC-2026-4404 PYSEC-2026-4405 PYSEC-2026-4406
+#   pillow: a crash in ImageMath, which this library does not use.
+AUDIT_IGNORE += CVE-2026-137940
+
 audit: ## Check every installed dependency against the OSV/PyPI advisory databases.
 	@uv sync --group dev --all-extras; \
-	uv run pip-audit --progress-spinner off
+	uv run pip-audit --progress-spinner off $(addprefix --ignore-vuln ,$(AUDIT_IGNORE))
 
 mutate: ## Break each security decision in turn and check a test notices (slow; not a CI gate).
 	@uv sync --group dev --all-extras; \

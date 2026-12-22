@@ -116,8 +116,8 @@ Four sinks share one record shape (`{"ts", "event", "data"}` with
   only shape that is correct without a lock. A folder of files is what
   `tail -F` and log shippers are for.
 - `PythonLoggingAuditLogger` — through the standard `logging` module,
-  which is how audit events reach **OpenTelemetry**: attach the OTel SDK's
-  logging handler to `llm_security_pipeline.audit` and they flow where
+  which is how audit events reach **OpenTelemetry**: attach the
+  logging handler of `opentelemetry-instrumentation-logging` to `llm_security_pipeline.audit` and they flow where
   the application's logs already go, with the event type and every field
   as indexed attributes. The library never imports OTel for this.
 

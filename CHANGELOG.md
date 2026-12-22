@@ -5,7 +5,14 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project uses [Semantic Versioning](https://semver.org/) — with the caveat
 that pre-1.0 minor releases may include breaking changes, called out below.
 
-## [0.3.1] — Unreleased
+## [Unreleased]
+
+### Fixed
+
+- The OpenTelemetry example in `PythonLoggingAuditLogger` imported
+  `LoggingHandler` from a module that does not have it.
+
+## [0.3.1] — 2026-12-22
 
 ### Fixed
 
@@ -85,6 +92,8 @@ that pre-1.0 minor releases may include breaking changes, called out below.
 
 ### Changed
 
+- `Registration` takes an optional `max_concurrency`. No limit by default,
+  as before.
 - `AUDIT_SCHEMA_VERSION` → 6: `reason` in `backend_degraded` and in denied
   `tool_call` events, `errors` under `detectors`, and `extractor_errors` in
   `media_scan` carry the type of an error instead of its message.
@@ -593,4 +602,5 @@ PostgreSQL and MySQL stores and tested against all three real backends.
   matched secrets as having been logged/forwarded unredacted, and rotate
   them.
 
+[0.3.1]: https://github.com/matteocacciola/llm-security-pipeline/releases/tag/v0.3.1
 [0.3.0]: https://github.com/matteocacciola/llm-security-pipeline/releases/tag/v0.3.0

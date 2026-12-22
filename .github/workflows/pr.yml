@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Set up uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@v10.4.2
       - name: Lint and type check
         run: |
           make lint
@@ -49,7 +49,7 @@ jobs:
           large-packages: true
           docker-images: false # Runs before any images are pulled (redis/postgres/mysql for test-backends), so this is a no-op either way; kept false to be explicit.
       - name: Set up uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@v10.4.2
       - name: Clean Docker system before build
         run: |
           docker system prune -f

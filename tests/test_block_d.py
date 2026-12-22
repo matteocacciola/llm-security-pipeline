@@ -126,12 +126,13 @@ async def test_logging_bridge_emits_a_record_with_indexed_attributes(caplog):
 
 async def test_audit_events_reach_opentelemetry_through_the_bridge():
     otel = pytest.importorskip("opentelemetry.sdk._logs")
+    bridge = pytest.importorskip("opentelemetry.instrumentation.logging.handler")
     from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
     exporter = InMemoryLogRecordExporter()
     provider = otel.LoggerProvider()
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
-    handler = otel.LoggingHandler(logger_provider=provider)
+    handler = bridge.LoggingHandler(logger_provider=provider)
     target = logging.getLogger("llm_security_pipeline.audit.otel_test")
     target.setLevel(logging.INFO)
     target.addHandler(handler)
