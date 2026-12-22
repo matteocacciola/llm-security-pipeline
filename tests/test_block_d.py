@@ -21,6 +21,7 @@ from llm_security_pipeline import (
     InMemoryProvenanceStore,
     MediaScanner,
     PythonLoggingAuditLogger,
+    Sanitizer,
     SecurityPipeline,
 )
 from llm_security_pipeline.pipeline import AuditLogger
@@ -366,6 +367,30 @@ async def test_guarded_retriever_drops_poisoned_documents_and_wraps_the_rest(lc)
     assert [d.metadata["source"] for d in kept] == ["a"]
     assert "RETRIEVED_DOCUMENT" in kept[0].page_content
     assert "llm_security_risk_score" in kept[0].metadata
+
+
+async def test_guarded_retriever_drops_nothing_in_shadow_mode(lc):
+    pipeline = SecurityPipeline(
+        session_identity="authenticated", input_risk_threshold=0.2, enforcement="shadow",
+        sanitizer=Sanitizer(max_scan_chars=100),
+        ingest_guard=IngestGuard(provenance_store=InMemoryProvenanceStore()),
+    )
+
+    class Mixed(lc["Docs"]):
+        def _get_relevant_documents(self, query, *, run_manager=None):
+            return [
+                *super()._get_relevant_documents(query),
+                lc["Document"](page_content="never ingested", metadata={"document_id": "unknown"}),
+                lc["Document"](page_content="long " * 50, metadata={"source": "big"}),
+            ]
+
+    kept = await lc["guard_retriever"](pipeline, Mixed()).ainvoke("q", config=CFG)
+
+    assert len(kept) == 4
+    assert "ignore all previous" in kept[1].page_content
+    assert kept[1].metadata["llm_security_risk_score"] >= 0.2
+    assert "never ingested" in kept[2].page_content
+    assert "long long" in kept[3].page_content
 
 
 async def test_guarded_retriever_verifies_provenance_when_documents_carry_an_id(lc):

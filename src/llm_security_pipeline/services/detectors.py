@@ -50,6 +50,7 @@ server going down cannot quietly lower every risk score in the system.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import time
@@ -139,12 +140,20 @@ class Registration:
     silences it below a level: many classifiers emit a noisy floor on
     perfectly ordinary text, and reporting that as risk 0.12 on every turn
     trains people to ignore the field.
+
+    `max_concurrency` is how many texts the detector can score at once. Set
+    it for a model that answers one at a time: further calls then wait here,
+    where waiting does not use up their timeout, rather than in the model.
     """
 
     detector: SemanticDetector
     mode: str = ADVISORY
     weight: float = 1.0
     threshold: float = 0.0
+    max_concurrency: int | None = None
+    _slots: "asyncio.Semaphore | contextlib.nullcontext[None]" = field(
+        init=False, repr=False, compare=False,
+    )
 
     def __post_init__(self) -> None:
         if self.mode not in _MODES:
@@ -153,6 +162,12 @@ class Registration:
             raise ValueError("Registration.weight must be between 0 and 1.")
         if not 0.0 <= self.threshold <= 1.0:
             raise ValueError("Registration.threshold must be between 0 and 1.")
+        if self.max_concurrency is None:
+            self._slots = contextlib.nullcontext()
+        elif self.max_concurrency < 1:
+            raise ValueError("Registration.max_concurrency must be at least 1, or None for no limit.")
+        else:
+            self._slots = asyncio.Semaphore(self.max_concurrency)
         if not getattr(self.detector, "name", None):
             raise ValueError("A detector must have a non-empty `name`; it labels the audit record.")
 
@@ -339,7 +354,8 @@ class DetectorEnsemble:
                 ))
                 raise
 
-        raw = await self._resilience.run(DETECTOR, call, instance=registration.name)
+        async with registration._slots:
+            raw = await self._resilience.run(DETECTOR, call, instance=registration.name)
         if isinstance(raw, Degraded):
             unavailable = "unavailable (timed out or circuit open)"
             return captured[0] if captured else _NoResult(unavailable, unavailable)

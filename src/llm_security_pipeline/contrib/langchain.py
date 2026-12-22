@@ -30,7 +30,9 @@ LangChain threads per-request identity through a chain.
 documents carry a `document_id` in metadata and a provenance store is
 configured — `verify_retrieved` drops the ones that do not verify. The
 surviving page content is wrapped as data, which is the structural
-defence.
+defence. In shadow mode no document is dropped: the verdicts are in the
+audit log and the score in the document's metadata. A `closed` failure
+policy still applies there.
 
 `guard_tool` wraps a tool so every invocation runs behind
 `authorized_tool_call` with a token issued for exactly that action and
@@ -223,17 +225,23 @@ def guard_retriever(pipeline: SecurityPipeline, retriever: BaseRetriever):
             for i, doc in enumerate(documents)
         ]
         scans = await pipeline.pre_process_external_batch(chunks, session_id=session_id, principal=principal)
+        enforcing = pipeline.enforcement == "enforce"
         kept: list[Document] = []
         for doc, scan in zip(documents, scans, strict=True):
-            if scan.blocked:
+            if scan.blocked and enforcing:
                 continue
             document_id = doc.metadata.get("document_id")
             if document_id and pipeline.ingest_guard.provenance_store is not None:
                 verdict = await pipeline.verify_retrieved(doc.page_content, document_id=str(document_id))
-                if not verdict.trusted:
+                if not verdict.trusted and enforcing:
                     continue
             kept.append(Document(
-                page_content=wrap_as_data(scan.normalized_text, tag="RETRIEVED_DOCUMENT"),
+                # An oversized document has no normalized text, and only
+                # gets this far in shadow mode.
+                page_content=wrap_as_data(
+                    scan.original_text if scan.oversized else scan.normalized_text,
+                    tag="RETRIEVED_DOCUMENT",
+                ),
                 metadata={**doc.metadata, "llm_security_risk_score": scan.risk_score},
             ))
         return kept

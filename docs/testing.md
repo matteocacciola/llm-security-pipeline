@@ -79,6 +79,8 @@ Tests live in `tests/` and run with pytest (`asyncio_mode = "auto"`, see
 - `test_audit_privacy.py` – that no exception message from a detector,
   extractor, tool or store reaches the audit log, the application log or a
   trace, while the caller still gets it.
+- `test_external_batch.py` – that a batch of chunks gets the verdicts,
+  metrics and audit events the same chunks get one by one.
 - `test_breaker_properties.py` – the circuit breaker under arbitrary
   interleavings of requests starting, answering, failing and being
   cancelled, with time passing and health being polled.

@@ -70,6 +70,16 @@ that pre-1.0 minor releases may include breaking changes, called out below.
   recorded now. The message is still in the exception, and on the results
   that have a place for it (see `docs/deployment.md`). Refusals by this
   library keep their reason in the audit log.
+- **Batch scans ignored semantic detectors**, enforcing ones included, and
+  so did `guard_retriever`. `pre_process_external_batch` now gives each chunk
+  the verdict, metrics and audit event `pre_process_external` gives it. If
+  you have detectors registered, expect their latency on retrieval, and
+  chunks they block to be blocked. For a model that answers one text at a
+  time set the new `Registration(max_concurrency=1)`, or a batch can make it
+  time out.
+- **`guard_retriever` dropped documents in shadow mode.** It keeps them all
+  now, and blocked external content counts as `would_block_total` there
+  rather than `blocks_total`.
 - **A detector kept running after its request was refused** for being over
   budget. It is cancelled now.
 

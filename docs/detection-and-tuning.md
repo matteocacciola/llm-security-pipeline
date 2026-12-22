@@ -120,7 +120,16 @@ going down cannot quietly lower every risk score in the system. The
 traffic when a classifier is unreachable trades a supporting signal for an
 outage.
 
-The lexical score is never overwritten: `sanitized.risk_score` stays what
+Detectors also score external content, one chunk at a time or in a batch
+(up to 8 chunks of a batch at once), so a slow detector adds its latency to
+retrieval too. **If your model answers one text at a time**, set
+`Registration(..., max_concurrency=1)`: calls queued inside the model use up
+their own 2-second timeout, and five timeouts in a row switch the detector
+off for a while, for user messages as well. Scoring external content,
+`risk_score` is the combined score, and the audit event
+has the breakdown.
+
+For a user message the lexical score is never overwritten: `sanitized.risk_score` stays what
 the pattern scan found, `combined_risk_score` is what the decision was
 taken on, and both are in the audit event, so the record can still answer
 which signal fired.
@@ -197,6 +206,12 @@ rather than a partially-mitigated version of it. Rate-limit counters keep
 incrementing — a shadow deployment that stops counting is not measuring
 the same system — but going over budget is recorded on
 `result.rate_limited` instead of raised.
+
+Scans of external content return their verdict in `blocked` in both modes,
+because your code decides what to do with a document; they count towards
+`would_block_total`, and `guard_retriever` drops nothing. A `closed` failure
+policy still applies: with the provenance store unreachable, retrieval fails
+in shadow mode too.
 
 ## Tracing
 

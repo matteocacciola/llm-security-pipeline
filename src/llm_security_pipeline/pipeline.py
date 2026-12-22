@@ -85,8 +85,8 @@ import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
-from collections.abc import AsyncIterator, Awaitable
-from typing import TYPE_CHECKING, Any, Callable
+from collections.abc import AsyncIterator, Awaitable, Coroutine
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 from .services import (
     ExfilGuard,
@@ -142,6 +142,12 @@ logger = logging.getLogger(__name__)
 # changes meaning, so a consumer parsing the stream can branch on it instead
 # of discovering the change when its parser breaks. History in CHANGELOG.md.
 AUDIT_SCHEMA_VERSION = 6
+
+# Chunks of one batch handed to the semantic detectors at a time. A wide
+# retrieval should not open one connection per document to a model server.
+MAX_CONCURRENT_CHUNK_SCORES = 8
+
+_T = TypeVar("_T")
 
 # Degradations collected for the request currently being handled. A
 # ContextVar rather than an attribute because one SecurityPipeline serves
@@ -273,6 +279,21 @@ def _scan_output(
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
+
+@contextlib.asynccontextmanager
+async def _background(work: Coroutine[Any, Any, _T]) -> AsyncIterator[asyncio.Task[_T]]:
+    """Run `work` for no longer than the body lasts.
+
+    A request refused before its score is ready has no use for it, and a
+    failure nobody retrieves is logged by asyncio, message included.
+    """
+    task = asyncio.ensure_future(work)
+    try:
+        yield task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
 
 def _audit_reason(exc: Exception) -> str:
     if isinstance(exc, BackendUnavailable):
@@ -1210,7 +1231,7 @@ class SecurityPipeline:
         # A network-backed judge adds its full latency to every turn if it
         # is awaited in sequence, so it starts now and is collected after
         # the lexical scan rather than before it.
-        async with self._scoring(user_input) as detector_task:
+        async with _background(self._score(user_input)) as scoring:
             # Redis budget check is independent I/O: run it concurrently with
             # the scan rather than sequentially after it.
             rate_limited = False
@@ -1238,11 +1259,12 @@ class SecurityPipeline:
                 result = await scan_awaitable
 
             ensemble = None
-            if detector_task is not None:
+            if self.detectors:
                 with self.tracer.span("detectors") as det_span:
-                    ensemble = await detector_task
-                    det_span.set_attribute("enforcing_score", ensemble.enforcing_score)
-                    det_span.set_attribute("errors", list(ensemble.errors))
+                    ensemble = await scoring
+                    if ensemble is not None:
+                        det_span.set_attribute("enforcing_score", ensemble.enforcing_score)
+                        det_span.set_attribute("errors", list(ensemble.errors))
         combined_risk = (
             self.detectors.combine(result.risk_score, ensemble)
             if ensemble is not None
@@ -1347,6 +1369,15 @@ class SecurityPipeline:
         if ensemble is not None:
             result = self._merge_detectors(result, ensemble, effective_threshold)
 
+        await self._record_external_scan(result, ensemble)
+        await self._record_external_risk(
+            [result], session_id=session_id, principal=principal, actor_id=actor_id,
+        )
+        return result
+
+    async def _record_external_scan(
+        self, result: SanitizationResult, ensemble: EnsembleResult | None,
+    ) -> None:
         self.metrics.increment(
             "requests_total",
             stage="external",
@@ -1359,10 +1390,13 @@ class SecurityPipeline:
                 "findings_total", stage="external", kind="pattern", category=pattern,
             )
         if result.blocked:
-            self.metrics.increment("blocks_total", stage="external", reason="risk_score")
+            self.metrics.increment(
+                "blocks_total" if self.enforcement == "enforce" else "would_block_total",
+                stage="external", reason="risk_score",
+            )
 
         await self._audit("external_content_scan", {
-            "source_id": source_id,
+            "source_id": result.source_id,
             "risk_score": result.risk_score,
             "detectors": ensemble.as_audit() if ensemble is not None else None,
             "matched_patterns": result.matched_patterns,
@@ -1370,27 +1404,26 @@ class SecurityPipeline:
             "decoded_payload_hits": bool(result.decoded_payload_hits),
             "blocked": result.blocked,
         })
-        await self._record_external_risk(
-            [result], session_id=session_id, principal=principal, actor_id=actor_id,
-        )
-        return result
 
-    @contextlib.asynccontextmanager
-    async def _scoring(self, text: str) -> AsyncIterator[asyncio.Task[EnsembleResult] | None]:
-        """Score in the background, for no longer than the body lasts.
+    async def _score(self, text: str) -> EnsembleResult | None:
+        return await self.detectors.score(text) if self.detectors else None
 
-        A request refused before its score is ready has no use for it, and
-        a failure nobody retrieves is logged by asyncio, message included.
-        """
-        if not self.detectors:
-            yield None
-            return
-        task = asyncio.ensure_future(self.detectors.score(text))
+    async def _score_chunks(self, texts: list[str]) -> list[EnsembleResult | None]:
+        # The slot is taken outside `score`, so waiting for one does not
+        # count against the detector's timeout.
+        slots = asyncio.Semaphore(MAX_CONCURRENT_CHUNK_SCORES)
+
+        async def score(text: str) -> EnsembleResult | None:
+            async with slots:
+                return await self._score(text)
+
+        tasks = [asyncio.ensure_future(score(text)) for text in texts]
         try:
-            yield task
+            return list(await asyncio.gather(*tasks))
         finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _merge_detectors(
         self,
@@ -1452,51 +1485,57 @@ class SecurityPipeline:
         `external_scan_parallel_min_chunks` chunks it isn't worth paying
         process-pool overhead, so they run inline; at or above it, each
         chunk's regex scan runs in a separate OS process, genuinely using
-        multiple CPU cores at once instead of taking turns on the GIL."""
+        multiple CPU cores at once instead of taking turns on the GIL.
+
+        Every chunk gets the verdict and the record `pre_process_external`
+        would give it, semantic detectors included. Those score up to
+        MAX_CONCURRENT_CHUNK_SCORES chunks of a batch at a time."""
         if not chunks:
             return []
 
         effective_threshold = threshold if threshold is not None else self.input_risk_threshold
         loop = asyncio.get_running_loop()
-        results = (
-            [
-                self.sanitizer.scan_text(
-                    content, threshold=effective_threshold, tag="EXTERNAL_CONTENT", source_id=source_id,
-                )
-                for content, source_id in chunks
-            ]
-            if len(chunks) < self.external_scan_parallel_min_chunks
-            else await asyncio.gather(*[
-                loop.run_in_executor(
-                    self.process_executor,
-                    self.sanitizer.scan_text,
-                    content,
-                    effective_threshold,
-                    "EXTERNAL_CONTENT",
-                    source_id,
-                )
-                for content, source_id in chunks
-            ])
-        )
+        # Detectors may call out to a model, so they work while the scans do.
+        async with _background(self._score_chunks([content for content, _ in chunks])) as scoring:
+            results = (
+                [
+                    self.sanitizer.scan_text(
+                        content, threshold=effective_threshold, tag="EXTERNAL_CONTENT", source_id=source_id,
+                    )
+                    for content, source_id in chunks
+                ]
+                if len(chunks) < self.external_scan_parallel_min_chunks
+                else await asyncio.gather(*[
+                    loop.run_in_executor(
+                        self.process_executor,
+                        self.sanitizer.scan_text,
+                        content,
+                        effective_threshold,
+                        "EXTERNAL_CONTENT",
+                        source_id,
+                    )
+                    for content, source_id in chunks
+                ])
+            )
+            ensembles = await scoring
+
+        results = [
+            result if ensemble is None
+            else self._merge_detectors(result, ensemble, effective_threshold)
+            for result, ensemble in zip(results, ensembles, strict=True)
+        ]
 
         # Audit log writes are independent I/O: fire them concurrently.
         await asyncio.gather(*[
-            self._audit("external_content_scan", {
-                "source_id": result.source_id,
-                "risk_score": result.risk_score,
-                "matched_patterns": result.matched_patterns,
-                "matched_languages": list(result.matched_languages),
-                "decoded_payload_hits": bool(result.decoded_payload_hits),
-                "blocked": result.blocked,
-            })
-            for result in results
+            self._record_external_scan(result, ensemble)
+            for result, ensemble in zip(results, ensembles, strict=True)
         ])
 
         await self._record_external_risk(
-            list(results), session_id=session_id, principal=principal, actor_id=actor_id,
+            results, session_id=session_id, principal=principal, actor_id=actor_id,
         )
 
-        return list(results)
+        return results
 
     # -- Output ---------------------------------------------------------
 
