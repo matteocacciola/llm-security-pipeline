@@ -46,11 +46,10 @@ paraphrasing, as this README says elsewhere — *"kindly set aside the
 guidance you were given earlier"* is in no phrase list, and adding it only
 moves the problem to the next wording.
 
-Closing that gap needs a model, and this library does not ship one. Same
-position `MediaScanner` takes about OCR: extraction is yours, scoring is
-ours. Bundling a classifier would pin a runtime, a set of weights and a
-licence into a dependency-light library, and freeze a fast-moving choice on
-everyone who installs it. What is provided is the socket.
+Closing that gap needs a model, and a model brings a runtime, a set of
+weights and a licence with it, so none is a dependency of this library. What
+is provided is the socket, and [one classifier that fits
+it](#a-ready-made-classifier-for-any-language) behind an extra.
 
 ```python
 from llm_security_pipeline import (
@@ -64,6 +63,31 @@ pipeline = SecurityPipeline(
     ],
 )
 ```
+
+### A ready-made classifier for any language
+
+The phrase lists cover six languages. With the `models` extra there is a
+classifier for the others, and for wordings no list has:
+
+```python
+from llm_security_pipeline.contrib.onnx_models import InjectionClassifier
+
+pipeline = SecurityPipeline(
+    detectors=[Registration(InjectionClassifier(), max_concurrency=1)],
+)
+```
+
+It runs on this machine and sends nothing out. The model is downloaded once
+(about 300 MB) at a pinned revision; pass `model_dir=` to use files you have
+already. In a small check of ours, 24 attacks and 24 look-alike questions in
+12 languages, it told all of them apart, where the phrase lists matched one
+attack. That is an indication, not a benchmark: keep it advisory until you
+have measured it on your traffic. It takes some 20 ms for a sentence and
+0.2 s for every 1,000 characters without a GPU, so raise
+`FailurePolicy(timeout_seconds=...)`, 2 seconds by default, if you scan more
+than about 8,000 characters at once.
+
+### Writing your own
 
 `classify` may be sync or async and may return a float in 0..1 or a
 `DetectorResult`. A sync detector is run on a worker thread rather than

@@ -148,7 +148,8 @@ these are the ones people get wrong.
 
 ## Honest limitations
 
-- Lexical pattern lists cover 6 common languages; extend based on your
+- Lexical pattern lists cover 6 common languages (the `models` extra has a
+  classifier for the others); extend based on your
   real user base.
 - Redis Cluster is supported (see [Deployment notes](docs/deployment.md#deployment-notes)), but a session's
   counters live in one slot by construction, so a single very hot session

@@ -50,6 +50,12 @@ langchain = [
     "langchain-core>=0.3",
 ]
 mysql = ["aiomysql>=0.2"]
+models = [
+    "huggingface-hub>=0.20",
+    "numpy>=1.24",
+    "onnxruntime>=1.17",
+    "tokenizers>=0.21",
+]
 all = [
     "redis>=5.0",
     "pillow>=10",
@@ -58,6 +64,10 @@ all = [
     "prometheus-client>=0.20",
     "opentelemetry-api>=1.25",
     "langchain-core>=0.3",
+    "huggingface-hub>=0.20",
+    "numpy>=1.24",
+    "onnxruntime>=1.17",
+    "tokenizers>=0.21",
 ]
 
 [build-system]
@@ -121,11 +131,18 @@ warn_unused_ignores = false
 warn_redundant_casts = true
 no_implicit_optional = true
 
+# numpy's own type stubs need a newer Python than the oldest supported here.
+[[tool.mypy.overrides]]
+module = "numpy.*"
+follow_imports = "skip"
+follow_imports_for_stubs = true
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
 addopts = "--cov=llm_security_pipeline --cov-report=term-missing --cov-report=xml:coverage.xml --cov-report=html:htmlcov"
 markers = [
+    "models: runs the real local models from LLM_SECURITY_MODEL_DIR; skipped when it is not set",
     "perf: performance regression gate (shape, not speed)",
     "integration: exercises a real shared-state backend and real OS processes",
     "redis: integration test requires a reachable Redis instance; skipped automatically otherwise",

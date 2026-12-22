@@ -7,6 +7,16 @@ that pre-1.0 minor releases may include breaking changes, called out below.
 
 ## [Unreleased]
 
+### Added
+
+- **Local models for any language**, behind the new `models` extra:
+  `InjectionClassifier`, a detector for attacks the phrase lists do not have,
+  and `GlinerRecognizer`, which finds people, places and organizations. Both
+  run on the machine, are downloaded at a pinned revision, and refuse to start
+  if they do not work on its processor.
+- `Entity` and `EntityRecognizer`, the interface for anything that can say
+  where personal data is in a text.
+
 ### Fixed
 
 - The OpenTelemetry example in `PythonLoggingAuditLogger` imported

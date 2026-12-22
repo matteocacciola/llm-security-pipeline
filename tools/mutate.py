@@ -174,6 +174,23 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     (f"{SRC}/services/media_guard.py",
      "                return await asyncio.wait_for(run_unbounded(extractor), self.extractor_timeout_seconds)",
      "                return await run_unbounded(extractor)", "extractor timeout not applied"),
+    (f"{SRC}/contrib/onnx_models.py",
+     "            tokenizer.truncation = None\n", "", "local model reads only the start of a text"),
+    (f"{SRC}/contrib/onnx_models.py",
+     '        text = _SURROGATE_RE.sub("\\ufffd", text)\n', "", "half an emoji switches a local model off"),
+    (f"{SRC}/contrib/onnx_models.py",
+     'self._options["encode_special_tokens"] = True', "pass", "user text read as a model's own marks"),
+    (f"{SRC}/contrib/onnx_models.py",
+     "            first = last - min(_WINDOW_OVERLAP_WORDS, (last - first) // 4)", "            first = last",
+     "name cut in two between windows"),
+    (f"{SRC}/contrib/onnx_models.py",
+     "range(0, len(tokens), room - _CLASSIFIER_OVERLAP)", "range(0, 1)",
+     "attack model scans only the first window"),
+    (f"{SRC}/contrib/onnx_models.py",
+     "        if not any(words[found[1]].start", "        if False and not any(words[found[1]].start",
+     "name model that finds nothing starts anyway"),
+    (f"{SRC}/contrib/onnx_models.py",
+     "                if in_line <= _LIST_LINE_WORDS:", "                if False:", "names one per line run together"),
 ]
 
 

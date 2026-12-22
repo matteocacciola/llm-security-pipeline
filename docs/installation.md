@@ -43,6 +43,7 @@ uv add llm-security-pipeline              # base: in-memory stores only
 uv add "llm-security-pipeline[redis]"     # Redis backend
 uv add "llm-security-pipeline[postgres]"  # PostgreSQL backend (asyncpg)
 uv add "llm-security-pipeline[mysql]"     # MySQL/MariaDB backend (aiomysql)
+uv add "llm-security-pipeline[models]"    # local models for names and attacks, in any language
 ```
 
 Note that `uv.lock` pins versions for *this repo's* development and CI

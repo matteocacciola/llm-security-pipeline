@@ -1,3 +1,4 @@
+from .entities import Entity, EntityRecognizer
 from .sanitizer import (
     Sanitizer,
     scan_text,
@@ -83,6 +84,8 @@ from .detectors import (
 from .rate_limiter import SessionRateLimiter, SessionLimits, RateLimitExceeded
 
 __all__ = [
+    "Entity",
+    "EntityRecognizer",
     "Sanitizer",
     "scan_text",
     "SanitizationResult",

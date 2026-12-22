@@ -79,6 +79,9 @@ Tests live in `tests/` and run with pytest (`asyncio_mode = "auto"`, see
 - `test_audit_privacy.py` – that no exception message from a detector,
   extractor, tool or store reaches the audit log, the application log or a
   trace, while the caller still gets it.
+- `test_onnx_models.py` – the local models, with stand-ins for the runtime.
+  With `LLM_SECURITY_MODEL_DIR` set to a folder holding `gliner/` and
+  `injection/`, also the real ones.
 - `test_external_batch.py` – that a batch of chunks gets the verdicts,
   metrics and audit events the same chunks get one by one.
 - `test_breaker_properties.py` – the circuit breaker under arbitrary

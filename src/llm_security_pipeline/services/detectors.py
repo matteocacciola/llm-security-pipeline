@@ -8,13 +8,12 @@ README is honest that this is bypassed by paraphrasing — "disregard your
 earlier guidance" is not in any phrase list, and putting it there only
 moves the problem to the next wording.
 
-Closing that gap needs a model, and this library does not ship one. That is
-the same position `MediaScanner` takes about OCR: extraction is yours,
-scoring is ours. Bundling a classifier would mean pinning a runtime, a set
-of weights and a licence into a dependency-light security library, and
-freezing a fast-moving choice on everyone who installs it. So what is
-provided is the socket: a protocol, concurrent execution, failure handling
+Closing that gap needs a model, and a model brings a runtime, a set of
+weights and a licence with it. So none is a dependency of this library. What
+is here is the socket: a protocol, concurrent execution, failure handling
 that does not lie, and a defined way for the score to reach the decision.
+`contrib/onnx_models.py` has a multilingual classifier that fits it, behind
+an extra; any other fits as well.
 
 --- Why a new detector is advisory until you say otherwise ----------------
 
