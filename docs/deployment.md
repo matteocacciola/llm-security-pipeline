@@ -232,6 +232,11 @@ backend is down, paying that timeout per request turns an availability
 problem into a latency problem for as long as it lasts, so after
 `failure_threshold` consecutive failures a circuit breaker applies the
 policy without calling out at all, retrying once every `recovery_seconds`.
+The retry is a single request, however many are waiting: the others follow
+the policy until it answers, and one success closes the breaker. Reads and
+writes of the same store have separate breakers, because after a failover to
+a read-only replica the reads succeed and the writes do not; in `health()`
+the read one appears as, for example, `token_replay:reads`.
 
 A guard you construct yourself keeps its own policy — that choice is yours
 — but the pipeline adopts its *reporting*, so a degraded check on your own

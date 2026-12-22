@@ -27,6 +27,8 @@ from llm_security_pipeline import (
     BackendUnavailable,
     CapabilityToken,
     FailurePolicy,
+    IngestGuard,
+    InMemoryProvenanceStore,
     ResilientBackend,
     ScopeGuard,
     SecurityPipeline,
@@ -339,6 +341,253 @@ async def test_a_recovered_backend_stops_being_reported_as_degraded():
     state["up"] = True
     assert await backend.run(RATE_LIMIT, flaky) == 1
     assert len(events) == 1
+
+
+class Clock:
+    """Stands in for the `time` module inside resilience.py only: asyncio
+    keeps the real one, so timeouts and the event loop are unaffected."""
+
+    def __init__(self):
+        self.now = 1_000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = Clock()
+    monkeypatch.setattr("llm_security_pipeline.resilience.time", fake)
+    return fake
+
+
+class ScriptedBackend:
+    """A backend whose answers the test decides. `gate`, when set, holds
+    every call in flight until the test releases it."""
+
+    def __init__(self):
+        self.calls = 0
+        self.up = True
+        self.gate: asyncio.Event | None = None
+
+    async def __call__(self):
+        self.calls += 1
+        gate, up = self.gate, self.up
+        if gate is not None:
+            await gate.wait()
+        if not up:
+            raise Boom("down")
+        return 1
+
+
+def _resilient(**policy) -> ResilientBackend:
+    return ResilientBackend(FailurePolicy(rate_limit="open", recovery_seconds=10, **policy))
+
+
+async def _trip(resilient: ResilientBackend, backend: ScriptedBackend) -> None:
+    backend.up = False
+    for _ in range(resilient.policy.failure_threshold):
+        await resilient.run(RATE_LIMIT, backend)
+    assert resilient.breaker_states() == {"rate_limit": "open"}
+    backend.up, backend.calls = True, 0
+
+
+async def test_failures_with_successes_in_between_never_trip_the_breaker():
+    """The threshold is on CONSECUTIVE failures. A backend that answers
+    most of the time is not down, however long the process lives."""
+    resilient, backend = _resilient(failure_threshold=3), ScriptedBackend()
+
+    for up in [False, False, True] * 5:
+        backend.up = up
+        await resilient.run(RATE_LIMIT, backend)
+
+    assert backend.calls == 15
+    assert resilient.breaker_states() == {}
+
+
+async def test_a_successful_probe_closes_the_breaker_completely(clock):
+    """One failure after a recovery is one failure, not the last straw of
+    the outage that is already over."""
+    resilient, backend = _resilient(failure_threshold=3), ScriptedBackend()
+    await _trip(resilient, backend)
+
+    clock.now += 10
+    assert await resilient.run(RATE_LIMIT, backend) == 1
+    backend.up = False
+    await resilient.run(RATE_LIMIT, backend)
+
+    assert resilient.breaker_states() == {}
+
+
+async def test_a_failed_probe_keeps_the_breaker_open_for_another_full_period(clock):
+    resilient, backend = _resilient(failure_threshold=3), ScriptedBackend()
+    await _trip(resilient, backend)
+
+    # A hung backend: the probe fails when it times out, not when it starts,
+    # and the new period runs from there.
+    clock.now += 10
+    backend.up, backend.gate = False, asyncio.Event()
+    probe = asyncio.create_task(resilient.run(RATE_LIMIT, backend))
+    try:
+        await asyncio.sleep(0.01)
+        clock.now += 2
+    finally:
+        backend.gate.set()
+        await asyncio.wait_for(probe, timeout=2)
+    backend.gate = None
+    clock.now += 9.5
+    await resilient.run(RATE_LIMIT, backend)
+    assert backend.calls == 1
+
+    clock.now += 0.5
+    await resilient.run(RATE_LIMIT, backend)
+    assert backend.calls == 2
+
+
+@pytest.mark.parametrize("read_health_first", [False, True])
+async def test_only_one_of_many_concurrent_requests_probes_the_backend(clock, read_health_first):
+    """Traffic does not arrive one request at a time. If everything waiting
+    at the end of the recovery period were let through, a hung backend
+    would cost every one of those requests its full timeout."""
+    resilient, backend = _resilient(failure_threshold=1), ScriptedBackend()
+    await _trip(resilient, backend)
+    clock.now += 10
+    if read_health_first:
+        # A health endpoint is polled all the time; reading must not spend
+        # the probe or close the breaker.
+        assert resilient.breaker_states() == {}
+
+    backend.gate = asyncio.Event()
+    tasks = [asyncio.create_task(resilient.run(RATE_LIMIT, backend)) for _ in range(10)]
+    try:
+        await asyncio.sleep(0.01)
+        assert backend.calls == 1
+        # Nine requests are being refused right now, and health says so.
+        assert resilient.breaker_states() == {"rate_limit": "open"}
+    finally:
+        backend.gate.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+
+    assert results.count(1) == 1
+    assert sum(r is DEGRADED for r in results) == 9
+    assert await resilient.run(RATE_LIMIT, backend) == 1
+
+
+async def test_a_cancelled_probe_leaves_the_probe_to_the_next_request(clock):
+    """The client that happened to be the probe disconnected. That says
+    nothing about the backend, so nobody should wait another period."""
+    resilient, backend = _resilient(failure_threshold=1), ScriptedBackend()
+    await _trip(resilient, backend)
+    clock.now += 10
+
+    backend.gate = asyncio.Event()
+    probe = asyncio.create_task(resilient.run(RATE_LIMIT, backend))
+    await asyncio.sleep(0.01)
+    assert backend.calls == 1
+    probe.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await probe
+
+    backend.gate = None
+    assert await resilient.run(RATE_LIMIT, backend) == 1
+    assert backend.calls == 2
+
+
+async def test_a_probe_that_never_returns_does_not_hold_the_breaker_open_forever(clock):
+    """Only possible with timeout_seconds=None, where nothing else would
+    ever end the probe."""
+    resilient, backend = _resilient(failure_threshold=1, timeout_seconds=None), ScriptedBackend()
+    await _trip(resilient, backend)
+    clock.now += 10
+
+    gate = backend.gate = asyncio.Event()
+    stuck = asyncio.create_task(resilient.run(RATE_LIMIT, backend))
+    try:
+        await asyncio.sleep(0.01)
+        backend.gate = None
+        assert await resilient.run(RATE_LIMIT, backend) is DEGRADED
+        clock.now += 10
+        assert await resilient.run(RATE_LIMIT, backend) == 1
+    finally:
+        gate.set()
+        await asyncio.wait_for(stuck, timeout=2)
+
+
+@pytest.mark.parametrize("late_call_succeeds", [False, True])
+async def test_answers_to_calls_made_before_the_trip_do_not_move_the_breaker(clock, late_call_succeeds):
+    """Calls already in flight when the breaker opens still come back. They
+    neither extend the outage nor end it: the probe decides that."""
+    resilient, backend = _resilient(failure_threshold=1), ScriptedBackend()
+    backend.gate, backend.up = asyncio.Event(), late_call_succeeds
+    late = asyncio.create_task(resilient.run(RATE_LIMIT, backend))
+    try:
+        await asyncio.sleep(0.01)
+        gate, backend.gate = backend.gate, None
+        await _trip(resilient, backend)
+        clock.now += 1
+    finally:
+        gate.set()
+        await asyncio.wait_for(late, timeout=2)
+
+    assert await resilient.run(RATE_LIMIT, backend) is DEGRADED
+    clock.now += 9
+    assert await resilient.run(RATE_LIMIT, backend) == 1
+
+
+class ReadOnlyNonceStore(InMemoryNonceStore):
+    """A replica after a failover: reads answer, writes are refused."""
+
+    writes = 0
+
+    async def check_and_increment(self, nonce, max_uses, ttl_seconds):
+        self.writes += 1
+        raise Boom("READONLY You can't write against a read only replica.")
+
+
+async def test_successful_reads_do_not_hide_a_store_that_refuses_writes():
+    """authorize() reads the revocation, then writes the nonce. On a shared
+    breaker each read would forgive the write before it, and the breaker
+    would never open however long the outage."""
+    store = ReadOnlyNonceStore()
+    guard = ScopeGuard(
+        secret_key=KEY, nonce_store=store, failure_policy=FailurePolicy(failure_threshold=3),
+    )
+    token = guard.issue_token("bot", ["read_crm"], subject="alice")
+    async with SecurityPipeline(session_identity="untrusted", scope_guard=guard) as pipeline:
+        for _ in range(10):
+            with pytest.raises(BackendUnavailable):
+                await guard.authorize(token, "read_crm", subject="alice")
+        report = await pipeline.health()
+
+    assert store.writes == 3
+    assert report["open_breakers"] == {"token_replay": "open"}
+    assert report["status"] == "degraded"
+
+
+async def test_session_risk_and_provenance_reads_have_their_own_breaker_too():
+    """Same shape as the nonce store, for the other two stores that are
+    both read and written by the guards."""
+
+    class ReadOnlySessions(InMemorySessionStore):
+        async def add_risk(self, *args, **kwargs):
+            raise Boom("READONLY")
+
+    class ReadOnlyProvenance(InMemoryProvenanceStore):
+        async def record(self, record):
+            raise Boom("READONLY")
+
+    policy = FailurePolicy(failure_threshold=3, provenance="open")
+    limiter = SessionRateLimiter(store=ReadOnlySessions(), failure_policy=policy)
+    ingest = IngestGuard(provenance_store=ReadOnlyProvenance(), failure_policy=policy)
+    for _ in range(3):
+        await limiter.record_turn_risk("s1", 0.1)
+        await limiter.is_session_flagged("s1")
+        await ingest.ingest("text", document_id="d1", source_id="web")
+        await ingest.verify_retrieved("text", document_id="d1")
+        await ingest.review_queue()
+
+    assert limiter._resilience.breaker_states() == {"session_risk": "open"}
+    assert ingest.resilience.breaker_states() == {"provenance": "open"}
 
 
 async def test_cancellation_is_not_converted_into_a_security_decision():

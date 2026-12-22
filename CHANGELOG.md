@@ -5,6 +5,24 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project uses [Semantic Versioning](https://semver.org/) — with the caveat
 that pre-1.0 minor releases may include breaking changes, called out below.
 
+## [0.3.1] — Unreleased
+
+### Fixed
+
+- **The circuit breaker counted failures that were not consecutive.** A
+  successful call was never recorded, so `failure_threshold` isolated
+  failures over the life of a process were enough to open it, and after an
+  outage a single failure reopened it. Successes now reset the count.
+  Reads and writes of a store have separate breakers, so that a read-only
+  replica answering reads does not hide failing writes; `open_breakers` in
+  `health()` can now contain keys such as `token_replay:reads`.
+- **After `recovery_seconds` every waiting request reached the backend**,
+  not one. A single probe is now admitted; the others follow the failure
+  policy until it answers. A cancelled probe gives its place to the next
+  request.
+- **`health()` closed an open breaker by reading it** once the recovery
+  period was over. Reading the state no longer changes it.
+
 ## [0.3.0] — 2026-09-04
 
 The library has no external users yet, so this release squashes everything

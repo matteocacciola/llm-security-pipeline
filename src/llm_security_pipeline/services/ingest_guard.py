@@ -45,6 +45,7 @@ from ..sessions.stores import ProvenanceRecord, ProvenanceStore
 from ..resilience import (
     Degraded,
     PROVENANCE,
+    READS,
     FailurePolicy,
     ResilientBackend,
 )
@@ -256,7 +257,7 @@ class IngestGuard:
         """Quarantined documents, oldest first."""
         store = self._require_store()
         result = await self._resilience().run(
-            PROVENANCE, lambda: store.list_by_decision(QUARANTINE, limit),
+            PROVENANCE, lambda: store.list_by_decision(QUARANTINE, limit), instance=READS,
         )
         return [] if isinstance(result, Degraded) else result
 
@@ -344,7 +345,9 @@ class IngestGuard:
         is usually a pipeline that bypassed the guard.
         """
         store = self._require_store()
-        record = await self._resilience().run(PROVENANCE, lambda: store.get(document_id))
+        record = await self._resilience().run(
+            PROVENANCE, lambda: store.get(document_id), instance=READS,
+        )
         if isinstance(record, Degraded):
             # Only reachable under an open policy, which for provenance
             # means "treat unverifiable as verified". Rarely the right

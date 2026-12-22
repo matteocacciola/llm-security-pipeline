@@ -89,6 +89,12 @@ DETECTOR = "detector"
 
 OPERATIONS = (TOKEN_REPLAY, RATE_LIMIT, SESSION_RISK, PROVENANCE, AUDIT, DETECTOR)
 
+# Breaker instance for calls that only read a store. After a failover to a
+# read-only replica, or with a full disk, reads answer while writes fail: on
+# a shared breaker every successful read would reset the count of failed
+# writes, and the breaker would never open.
+READS = "reads"
+
 
 class BackendUnavailable(Exception):
     """A guard could not reach its backend and the policy says to refuse.
@@ -216,37 +222,70 @@ DEFAULT_FAILURE_POLICY = FailurePolicy()
 
 
 class _CircuitBreaker:
-    """One breaker per operation category.
+    """One breaker per operation category (see ResilientBackend for the
+    categories that need more than one).
 
     Deliberately not shared across categories: they fail together in
     practice, but a breaker that trips for one guard because another one
     was unlucky is hard to reason about during an incident.
+
+    Closed, it counts consecutive failures. Open, it refuses calls for
+    `recovery_seconds`, then admits a single probe whose outcome decides:
+    success closes it, failure opens it for another full period.
     """
 
     def __init__(self, failure_threshold: int, recovery_seconds: float):
         self._threshold = failure_threshold
         self._recovery = recovery_seconds
         self._consecutive_failures = 0
-        self._opened_at: float | None = None
+        # None while closed. While open, the start of the current refusal
+        # period: the trip, or the latest probe.
+        self._refusing_since: float | None = None
 
     @property
-    def is_tripped(self) -> bool:
-        if self._opened_at is None:
+    def is_refusing(self) -> bool:
+        """Whether a call made now would be refused. Reading it changes
+        nothing: a health endpoint polls this."""
+        return (
+            self._refusing_since is not None
+            and time.monotonic() - self._refusing_since < self._recovery
+        )
+
+    def admit(self) -> bool:
+        """Register a call about to be made; True if it is the probe.
+
+        Admitting a probe starts a new refusal period, which is what keeps
+        everyone else out while it is in flight. It is also what frees the
+        slot if the probe never returns (`timeout_seconds=None`).
+        """
+        if self._refusing_since is None:
             return False
-        if time.monotonic() - self._opened_at >= self._recovery:
-            # Half-open: let exactly one call through to test the backend.
-            self._opened_at = None
-            return False
+        self._refusing_since = time.monotonic()
         return True
 
-    def record_success(self) -> None:
-        self._consecutive_failures = 0
-        self._opened_at = None
+    # While the breaker is open only a probe has a say: calls admitted
+    # before the trip are still coming back, and describe the past.
 
-    def record_failure(self) -> None:
+    def record_success(self, probe: bool) -> None:
+        if self._refusing_since is not None and not probe:
+            return
+        self._consecutive_failures = 0
+        self._refusing_since = None
+
+    def record_failure(self, probe: bool) -> None:
+        if self._refusing_since is not None:
+            if probe:
+                self._refusing_since = time.monotonic()
+            return
         self._consecutive_failures += 1
         if self._consecutive_failures >= self._threshold:
-            self._opened_at = time.monotonic()
+            self._refusing_since = time.monotonic()
+
+    def record_cancelled(self, probe: bool) -> None:
+        """The caller went away, which says nothing about the backend. If
+        it was the probe, the next call takes its place."""
+        if probe and self._refusing_since is not None:
+            self._refusing_since = time.monotonic() - self._recovery
 
 
 class Degraded:
@@ -282,8 +321,8 @@ class ResilientBackend:
     ):
         self.policy = policy or DEFAULT_FAILURE_POLICY
         self._on_degraded = on_degraded
-        # Keyed by (operation, instance). Most operations have one
-        # instance — there is one nonce store — but detectors have one
+        # Keyed by (operation, instance). Calls that only read a store use
+        # the READS instance, apart from its writes. Detectors have one
         # breaker EACH: a breaker shared across the category would let one
         # broken model server switch off every other detector alongside
         # it, which is a healthy signal lost to an unrelated failure.
@@ -298,11 +337,16 @@ class ResilientBackend:
 
     def breaker_states(self) -> dict[str, str]:
         """For a health report: which (operation, instance) breakers are
-        currently open. An empty dict is the healthy answer."""
+        refusing calls right now. An empty dict is the healthy answer.
+
+        A breaker whose recovery period is over is not listed even if no
+        call has probed the backend yet: a service taken out of rotation
+        for being "degraded" would otherwise never get the request that
+        proves it has recovered."""
         return {
             f"{op}:{inst}" if inst else op: "open"
             for (op, inst), breaker in self._breakers.items()
-            if breaker.is_tripped
+            if breaker.is_refusing
         }
 
     def _breaker(self, operation: str, instance: str) -> _CircuitBreaker:
@@ -325,7 +369,7 @@ class ResilientBackend:
         policy for `operation` is open.
 
         `call` is a factory rather than an awaitable so that nothing is
-        started when the breaker is already tripped. It must contain ONLY
+        started while the breaker is refusing calls. It must contain ONLY
         the backend round trip: a domain exception raised by the caller's
         own logic (over budget, out of scope) must not be mistaken for an
         unreachable backend.
@@ -333,27 +377,32 @@ class ResilientBackend:
         decision = self.policy.decision_for(operation)
         breaker = self._breaker(operation, instance)
 
-        if breaker.is_tripped:
+        if breaker.is_refusing:
             return await self._degrade(
                 operation, decision, fallback,
                 reason="circuit breaker open after repeated failures",
                 cause=None, circuit_open=True,
             )
 
+        probe = breaker.admit()
         try:
             if self.policy.timeout_seconds is None:
-                return await call()
-            return await asyncio.wait_for(call(), self.policy.timeout_seconds)
+                result = await call()
+            else:
+                result = await asyncio.wait_for(call(), self.policy.timeout_seconds)
         except asyncio.CancelledError:
             # Not a backend failure: the caller went away. Cancellation must
             # never be converted into a security decision.
+            breaker.record_cancelled(probe)
             raise
         except Exception as exc:
-            breaker.record_failure()
+            breaker.record_failure(probe)
             return await self._degrade(
                 operation, decision, fallback,
                 reason=f"{type(exc).__name__}: {exc}"[:300], cause=exc,
             )
+        breaker.record_success(probe)
+        return result
 
     async def _degrade(
         self,

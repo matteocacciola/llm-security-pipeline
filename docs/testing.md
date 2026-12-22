@@ -75,6 +75,9 @@ Tests live in `tests/` and run with pytest (`asyncio_mode = "auto"`, see
   security decision, that the breaker stops calling a dead backend and lets
   one call through after recovery, and above all that no fail-open decision
   is silent.
+- `test_breaker_properties.py` – the circuit breaker under arbitrary
+  interleavings of requests starting, answering, failing and being
+  cancelled, with time passing and health being polled.
 - `test_key_rotation.py` – the three-step rotation walked end to end,
   asserting that a token issued before each step still verifies after it,
   plus both ways of getting the order wrong, and that the key id is

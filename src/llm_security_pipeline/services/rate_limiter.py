@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from ..resilience import (
     Degraded,
     RATE_LIMIT,
+    READS,
     SESSION_RISK,
     FailurePolicy,
     ResilientBackend,
@@ -211,7 +212,7 @@ class SessionRateLimiter:
         # answer by construction: the flag cannot be read, so nothing it
         # would have blocked is blocked.
         flagged = await self._resilience.run(
-            SESSION_RISK, lambda: self._store.is_flagged(key), fallback=False,
+            SESSION_RISK, lambda: self._store.is_flagged(key), fallback=False, instance=READS,
         )
         return bool(flagged)
 

@@ -34,6 +34,7 @@ from types import MappingProxyType
 from ..resilience import (
     BackendUnavailable,
     Degraded,
+    READS,
     TOKEN_REPLAY,
     FailurePolicy,
     ResilientBackend,
@@ -779,6 +780,7 @@ class ScopeGuard:
         if bound_subject is not None:
             revoked = await self._resilience.run(
                 TOKEN_REPLAY, lambda: self._nonce_store.revoked_at(str(bound_subject)),
+                instance=READS,
             )
             if (
                 not isinstance(revoked, Degraded)
