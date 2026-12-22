@@ -24,6 +24,8 @@ the library never imports it unless asked.
 A span is indexed and searched like a metric label, and ends up in a
 backend that is as widely readable as the metrics one. The same
 identifiers are refused for the same reasons: see metrics.FORBIDDEN_LABELS.
+For the same reason a span that fails records the type of the error and not
+its message.
 """
 
 from __future__ import annotations
@@ -93,10 +95,21 @@ class SafeTracer:
             # span's job is to show what happened, not to change it.
             guarded.set_attribute("error", True)
             guarded.set_attribute("error.type", type(exc).__name__)
-            cm.__exit__(type(exc), exc, exc.__traceback__)
+            if isinstance(exc, Exception):
+                # A tracer records the exception it is given, message and
+                # traceback included, and both can quote the input.
+                shown = SpanError(type(exc).__name__)
+                cm.__exit__(SpanError, shown, None)
+            else:
+                cm.__exit__(type(exc), exc, exc.__traceback__)
             raise
         else:
             cm.__exit__(None, None, None)
+
+
+class SpanError(Exception):
+    """What a tracer sees when a span fails. Its message is the type of the
+    error that occurred; the error itself goes to the caller."""
 
 
 class _GuardedSpan:

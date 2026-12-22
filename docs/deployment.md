@@ -126,6 +126,19 @@ design; it is the record of what happened to whom. Treat whatever backend
 receives it as audit-grade, which is not what a metrics or tracing backend
 usually is.
 
+It does not keep **error messages** from detectors, extractors, stores and
+tools, which can quote the text they were given: only the type of the error
+is recorded, there, in the application log and in traces. The message,
+shortened if long, is on the result where it has a place for it: `degraded`
+and `detectors.errors` from `pre_process`, `degraded` from `post_process`,
+`extractor_errors` from `pre_process_media`. An exception raised to the
+caller has it in full. Scans of external content and tool calls that go on
+despite a failure report only its type, so look for the message in the
+logs of the detector or store itself.
+
+Refusals by this library keep their reason, which for a token constraint
+includes the value the call was made with.
+
 ## Budgets per tier
 
 `SessionLimits` is one set of numbers; a SaaS has several. Pass

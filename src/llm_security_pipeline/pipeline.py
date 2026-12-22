@@ -108,7 +108,7 @@ from .services import (
     RateLimitExceeded,
 )
 from .services.output_guard import Canary, _redactor, clean_forbidden_literals
-from .services.scope_guard import DEFAULT_REVOCATION_TTL
+from .services.scope_guard import DEFAULT_REVOCATION_TTL, ScopeError
 from .services.detectors import (
     DetectorEnsemble,
     EnsembleResult,
@@ -125,6 +125,7 @@ from .tracing import SafeTracer, Tracer
 from .resilience import (
     AUDIT,
     OPERATIONS,
+    BackendUnavailable,
     Degradation,
     FailurePolicy,
     ResilientBackend,
@@ -140,7 +141,7 @@ logger = logging.getLogger(__name__)
 # Stamped on every audit event. Bump it when a field is added, renamed or
 # changes meaning, so a consumer parsing the stream can branch on it instead
 # of discovering the change when its parser breaks. History in CHANGELOG.md.
-AUDIT_SCHEMA_VERSION = 5
+AUDIT_SCHEMA_VERSION = 6
 
 # Degradations collected for the request currently being handled. A
 # ContextVar rather than an attribute because one SecurityPipeline serves
@@ -272,6 +273,14 @@ def _scan_output(
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
+
+def _audit_reason(exc: Exception) -> str:
+    if isinstance(exc, BackendUnavailable):
+        return exc.audit_reason
+    if isinstance(exc, (ScopeError, RateLimitExceeded)):
+        return str(exc)
+    return type(exc).__name__
+
 
 class ToolResultBlocked(Exception):
     """A tool ran, and what it returned looked like an injection.
@@ -1201,45 +1210,39 @@ class SecurityPipeline:
         # A network-backed judge adds its full latency to every turn if it
         # is awaited in sequence, so it starts now and is collected after
         # the lexical scan rather than before it.
-        detector_task = (
-            asyncio.ensure_future(self.detectors.score(user_input))
-            if self.detectors
-            else None
-        )
-
-        # Redis budget check is independent I/O: run it concurrently with
-        # the scan rather than sequentially after it.
-        rate_limited = False
-        if scoped_session is not None:
-            if self.enforcement == "shadow":
-                # The counter still has to be incremented — a shadow
-                # deployment that does not count is not measuring the same
-                # system — but going over budget is recorded, not raised.
-                scan_outcome, limit_outcome = await asyncio.gather(
-                    scan_awaitable,
-                    self.rate_limiter.check_request(scoped_session, limits=limits),
-                    return_exceptions=True,
-                )
-                if isinstance(scan_outcome, BaseException):
-                    raise scan_outcome
-                result = scan_outcome
-                rate_limited = isinstance(limit_outcome, RateLimitExceeded)
-                if isinstance(limit_outcome, BaseException) and not rate_limited:
-                    raise limit_outcome
+        async with self._scoring(user_input) as detector_task:
+            # Redis budget check is independent I/O: run it concurrently with
+            # the scan rather than sequentially after it.
+            rate_limited = False
+            if scoped_session is not None:
+                if self.enforcement == "shadow":
+                    # The counter still has to be incremented — a shadow
+                    # deployment that does not count is not measuring the same
+                    # system — but going over budget is recorded, not raised.
+                    scan_outcome, limit_outcome = await asyncio.gather(
+                        scan_awaitable,
+                        self.rate_limiter.check_request(scoped_session, limits=limits),
+                        return_exceptions=True,
+                    )
+                    if isinstance(scan_outcome, BaseException):
+                        raise scan_outcome
+                    result = scan_outcome
+                    rate_limited = isinstance(limit_outcome, RateLimitExceeded)
+                    if isinstance(limit_outcome, BaseException) and not rate_limited:
+                        raise limit_outcome
+                else:
+                    result, _ = await asyncio.gather(
+                        scan_awaitable, self.rate_limiter.check_request(scoped_session, limits=limits)
+                    )
             else:
-                result, _ = await asyncio.gather(
-                    scan_awaitable, self.rate_limiter.check_request(scoped_session, limits=limits)
-                )
-        else:
-            result = await scan_awaitable
+                result = await scan_awaitable
 
-        if detector_task is not None:
-            with self.tracer.span("detectors") as det_span:
-                ensemble = await detector_task
-                det_span.set_attribute("enforcing_score", ensemble.enforcing_score)
-                det_span.set_attribute("errors", list(ensemble.errors))
-        else:
             ensemble = None
+            if detector_task is not None:
+                with self.tracer.span("detectors") as det_span:
+                    ensemble = await detector_task
+                    det_span.set_attribute("enforcing_score", ensemble.enforcing_score)
+                    det_span.set_attribute("errors", list(ensemble.errors))
         combined_risk = (
             self.detectors.combine(result.risk_score, ensemble)
             if ensemble is not None
@@ -1371,6 +1374,23 @@ class SecurityPipeline:
             [result], session_id=session_id, principal=principal, actor_id=actor_id,
         )
         return result
+
+    @contextlib.asynccontextmanager
+    async def _scoring(self, text: str) -> AsyncIterator[asyncio.Task[EnsembleResult] | None]:
+        """Score in the background, for no longer than the body lasts.
+
+        A request refused before its score is ready has no use for it, and
+        a failure nobody retrieves is logged by asyncio, message included.
+        """
+        if not self.detectors:
+            yield None
+            return
+        task = asyncio.ensure_future(self.detectors.score(text))
+        try:
+            yield task
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     def _merge_detectors(
         self,
@@ -1770,7 +1790,7 @@ class SecurityPipeline:
             "source_id": source_id,
             "media_type": media_type,
             "extractors": [e.extractor for e in result.extractions],
-            "extractor_errors": result.extractor_errors,
+            "extractor_errors": result.audit_errors(),
             "oversized": result.oversized,
             "risk_score": result.risk_score,
             "combined_risk_score": result.combined_risk_score,
@@ -1868,9 +1888,10 @@ class SecurityPipeline:
                 "token_key_id": getattr(token, "key_id", None),
             })
         except Exception as exc:
-            # The exception TYPE is the reason and is low cardinality; its
-            # message is not, and may quote the input, so it stays in the
-            # audit log where identifiers already live.
+            # The exception TYPE is the reason for the metrics, being low
+            # cardinality. The audit log adds the message of this library's
+            # own refusals; a tool's can quote its input, and goes only to
+            # the caller.
             self.metrics.increment(
                 "requests_total", stage="tool_call", outcome="denied",
                 enforcement=self.enforcement,
@@ -1882,7 +1903,7 @@ class SecurityPipeline:
                 self.metrics.increment("rate_limited_total", stage="tool_call")
             await self._audit("tool_call", {
                 "session_id": session_id, "principal": principal,
-                "action": action, "status": "denied", "reason": str(exc),
+                "action": action, "status": "denied", "reason": _audit_reason(exc),
                 "token_key_id": getattr(token, "key_id", None),
             })
             raise

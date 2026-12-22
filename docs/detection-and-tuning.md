@@ -208,7 +208,9 @@ the external scan under that, `pre_process_media`. Attributes carry the
 verdict (outcome, scores, matched pattern names) and go through the same
 identifier guard as metric labels, for the same reason. The library never
 creates a provider of its own: it would compete with the application's or
-export to nowhere. A tracer that raises is swallowed and logged once.
+export to nowhere. A tracer that raises is swallowed and logged once. A
+span that fails records the type of the error, not its message, which can
+quote the input.
 
 ## Metrics
 

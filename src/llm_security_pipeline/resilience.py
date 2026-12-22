@@ -115,6 +115,12 @@ class BackendUnavailable(Exception):
             "allowed through unchecked."
         )
 
+    @property
+    def audit_reason(self) -> str:
+        """The message without that of the cause, which can quote input."""
+        cause = f" ({type(self.cause).__name__})" if self.cause is not None else ""
+        return f"{self.operation} backend unavailable{cause}"
+
 
 @dataclass(frozen=True)
 class Degradation:
@@ -122,14 +128,19 @@ class Degradation:
 
     operation: str
     decision: str
+    # For the caller handling the request: includes the message of the
+    # error, which can quote what the backend or detector was sent.
     reason: str
     circuit_open: bool = False
+    # The type of that error. None when the breaker was already open.
+    error_type: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
+        """For the audit log: the type of the error, not its message."""
         return {
             "operation": self.operation,
             "decision": self.decision,
-            "reason": self.reason,
+            "reason": self.error_type or self.reason,
             "circuit_open": self.circuit_open,
         }
 
@@ -415,10 +426,11 @@ class ResilientBackend:
     ) -> T | Degraded:
         event = Degradation(
             operation=operation, decision=decision, reason=reason, circuit_open=circuit_open,
+            error_type=type(cause).__name__ if cause is not None else None,
         )
         logger.warning(
             "Backend unavailable for %s check (%s); failure policy is '%s'.",
-            operation, reason, decision,
+            operation, event.error_type or reason, decision,
         )
         if self._on_degraded is not None:
             outcome = self._on_degraded(event)

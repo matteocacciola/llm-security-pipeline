@@ -64,6 +64,20 @@ that pre-1.0 minor releases may include breaking changes, called out below.
 - **A partial leak that did not block was not reported.**
   `leaked_before_holdback` in the audit event and `stream_leaks_total` now
   include PII whose front was emitted before it was recognized.
+- **Error messages could carry user text into the audit log**, the
+  application log and traces: the exceptions of detectors, extractors, stores
+  and tools often quote what they were given. Only the type of the error is
+  recorded now. The message is still in the exception, and on the results
+  that have a place for it (see `docs/deployment.md`). Refusals by this
+  library keep their reason in the audit log.
+- **A detector kept running after its request was refused** for being over
+  budget. It is cancelled now.
+
+### Changed
+
+- `AUDIT_SCHEMA_VERSION` → 6: `reason` in `backend_degraded` and in denied
+  `tool_call` events, `errors` under `detectors`, and `extractor_errors` in
+  `media_scan` carry the type of an error instead of its message.
 
 ## [0.3.0] — 2026-09-04
 

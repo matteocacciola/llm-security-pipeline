@@ -76,6 +76,9 @@ Tests live in `tests/` and run with pytest (`asyncio_mode = "auto"`, see
   security decision, that the breaker stops calling a dead backend and lets
   one call through after recovery, and above all that no fail-open decision
   is silent.
+- `test_audit_privacy.py` – that no exception message from a detector,
+  extractor, tool or store reaches the audit log, the application log or a
+  trace, while the caller still gets it.
 - `test_breaker_properties.py` – the circuit breaker under arbitrary
   interleavings of requests starting, answering, failing and being
   cancelled, with time passing and health being polled.
@@ -126,7 +129,7 @@ only Redis up still exercises the Redis cases and cleanly skips the
 PostgreSQL/MySQL ones instead of failing.
 
 Every audit event carries `schema_version` (`AUDIT_SCHEMA_VERSION`,
-currently 5); it is bumped whenever a field is added, renamed or changes
+currently 6); it is bumped whenever a field is added, renamed or changes
 meaning, so a consumer can branch on it instead of finding out when its
 parser breaks. The history is in `CHANGELOG.md`.
 

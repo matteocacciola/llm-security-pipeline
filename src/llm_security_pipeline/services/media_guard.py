@@ -86,6 +86,13 @@ class MediaScanResult:
     # input: "too big to look at" and "looked at, clean" must not produce
     # the same verdict.
     oversized: bool = False
+    # The type of each error in `extractor_errors`, whose message can quote
+    # the document.
+    extractor_error_types: dict[str, str] = field(default_factory=dict)
+
+    def audit_errors(self) -> dict[str, str]:
+        """What failed, for the audit log: the type of each error."""
+        return {name: self.extractor_error_types.get(name, "error") for name in self.extractor_errors}
 
     @property
     def matched_patterns(self) -> list[str]:
@@ -357,6 +364,7 @@ class MediaScanner:
             name = getattr(extractor, "name", repr(extractor))
             if isinstance(outcome, BaseException):
                 result.extractor_errors[name] = str(outcome)
+                result.extractor_error_types[name] = type(outcome).__name__
                 continue
             result.extractions.extend(outcome)
 

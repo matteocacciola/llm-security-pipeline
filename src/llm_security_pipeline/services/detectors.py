@@ -56,13 +56,17 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import NamedTuple, Protocol, runtime_checkable
 
 from ..resilience import DETECTOR, Degraded, FailurePolicy, ResilientBackend
 
 ADVISORY = "advisory"
 ENFORCING = "enforcing"
 _MODES = (ADVISORY, ENFORCING)
+
+
+class ScoreOutOfRange(ValueError):
+    """A detector answered on a scale other than 0..1."""
 
 
 @dataclass(frozen=True)
@@ -82,7 +86,7 @@ class DetectorResult:
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.score <= 1.0:
-            raise ValueError(
+            raise ScoreOutOfRange(
                 f"Detector {self.detector!r} returned {self.score}, outside 0..1. "
                 "Map your model's native output onto that scale before returning "
                 "it; the pipeline compares it against thresholds on that scale."
@@ -179,6 +183,9 @@ class EnsembleResult:
     errors: dict[str, str] = field(default_factory=dict)
     enforcing_score: float = 0.0
     advisory_score: float = 0.0
+    # `errors` as it may be recorded: an exception's message can quote the
+    # text that was scored, so here it is only its type.
+    error_types: dict[str, str] = field(default_factory=dict)
 
     @property
     def ran(self) -> bool:
@@ -194,7 +201,7 @@ class EnsembleResult:
             "labels": {r.detector: r.label for r in self.results if r.label},
             "enforcing_score": round(self.enforcing_score, 3),
             "advisory_score": round(self.advisory_score, 3),
-            "errors": dict(self.errors),
+            "errors": {name: self.error_types.get(name, "error") for name in self.errors},
         }
 
 
@@ -285,11 +292,12 @@ class DetectorEnsemble:
 
         result = EnsembleResult()
         for registration, outcome in zip(self.registrations, outcomes, strict=True):
-            if isinstance(outcome, str):
+            if isinstance(outcome, _NoResult):
                 # A reason, not a score. Excluded from the arithmetic on
                 # purpose: a detector that did not answer has no opinion,
                 # and 0.0 is an opinion.
-                result.errors[registration.name] = outcome
+                result.errors[registration.name] = outcome.reason
+                result.error_types[registration.name] = outcome.recorded
                 continue
             result.results.append(outcome)
             contribution = registration.contribution(outcome)
@@ -299,13 +307,13 @@ class DetectorEnsemble:
                 result.advisory_score = max(result.advisory_score, contribution)
         return result
 
-    async def _run_one(self, registration: Registration, text: str) -> "DetectorResult | str":
+    async def _run_one(self, registration: Registration, text: str) -> "DetectorResult | _NoResult":
         """Run one detector, returning its result or a reason it has none.
 
         Never returns a score for a detector that failed: the caller puts
         the reason in `errors` and leaves it out of the arithmetic.
         """
-        captured: dict[str, str] = {}
+        captured: list[_NoResult] = []
 
         async def call() -> object:
             try:
@@ -323,13 +331,30 @@ class DetectorEnsemble:
             except Exception as exc:
                 # Kept so the audit record says what broke rather than the
                 # generic "unavailable" the policy layer would report.
-                captured["error"] = f"{type(exc).__name__}: {exc}"[:200]
+                kind = type(exc).__name__
+                captured.append(_NoResult(
+                    f"{kind}: {exc}"[:200],
+                    # Raised by DetectorResult, in this module's own words.
+                    str(exc) if isinstance(exc, ScoreOutOfRange) else kind,
+                ))
                 raise
 
         raw = await self._resilience.run(DETECTOR, call, instance=registration.name)
         if isinstance(raw, Degraded):
-            return captured.get("error", "unavailable (timed out or circuit open)")
-        return _normalize(registration.name, raw)
+            unavailable = "unavailable (timed out or circuit open)"
+            return captured[0] if captured else _NoResult(unavailable, unavailable)
+        normalized = _normalize(registration.name, raw)
+        if isinstance(normalized, str):
+            # A broken contract, in this module's own words.
+            return _NoResult(normalized, normalized)
+        return normalized
+
+
+class _NoResult(NamedTuple):
+    """Why a detector gave no score: for the caller, and for the record."""
+
+    reason: str
+    recorded: str
 
 
 def _is_async(detector: SemanticDetector) -> bool:
