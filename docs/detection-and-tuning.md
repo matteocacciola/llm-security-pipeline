@@ -142,7 +142,8 @@ out has not looked. It is recorded in `errors`, surfaced in
 going down cannot quietly lower every risk score in the system. The
 `detector` failure-policy category defaults to open, because refusing
 traffic when a classifier is unreachable trades a supporting signal for an
-outage.
+outage. Documents being ingested can wait, so there it is different: they are
+[held back](guards.md#ingestion-time-scanning) until the detector answers.
 
 Detectors also score external content, one chunk at a time or in a batch
 (up to 8 chunks of a batch at once), so a slow detector adds its latency to

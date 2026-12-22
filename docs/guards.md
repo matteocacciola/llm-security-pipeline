@@ -19,6 +19,8 @@ verdict = await pipeline.ingest_document(
 )
 if verdict.accepted:
     index.add(page_text, metadata={"document_id": "wiki:1024"})
+elif verdict.unchecked:
+    ...                                # ingest it again later, see below
 else:
     review_queue.put(verdict)          # "quarantine" or "reject"
 ```
@@ -54,6 +56,40 @@ belongs with deleting the document from your index.
 
 Batch ingestion (`ingest_batch`) parallelizes scanning across the process
 pool on the same terms as `pre_process_external_batch`.
+
+[Semantic detectors](detection-and-tuning.md#semantic-detectors) are asked at
+ingest too, in pieces of 1,500 characters, and the highest score counts. An
+enforcing one can quarantine or reject a document by the same per-tier
+thresholds; an advisory one is only recorded. The untrusted tier quarantines
+from 0.25, which a classifier can give to ordinary text: register it with
+`threshold=0.5` or what your own documents suggest.
+
+If an enforcing detector does not answer, a document with nothing else against
+it is quarantined with the reason `detector_unavailable` and
+`verdict.unchecked` set: in the index it would be read many times, and nothing
+would say it was never checked. This holds whatever the failure policy for
+detectors is. The document is not in `review_queue()`. When the detector works
+again, ingest these documents again, and add to the index those that pass:
+
+```python
+for record in await pipeline.unchecked_documents(limit=1000):
+    text = load(record.document_id)
+    verdict = await pipeline.ingest_document(
+        text, document_id=record.document_id, source_id=record.source_id, trust=record.trust,
+    )
+    if verdict.accepted:
+        index.add(text, metadata={"document_id": record.document_id})
+```
+
+A document that was already accepted and has not changed stays accepted, so
+that ingesting a knowledge base again during an outage does not empty it.
+
+A model takes time: `InjectionClassifier` reads some 5,000 characters a second
+without a GPU. Ingesting shares it with your users' messages. With
+`Registration(max_concurrency=...)` a message waits for one piece at most;
+failures at ingest have their own circuit breaker, `<detector>:ingest` in
+`health()`, and do not switch the detector off for messages. A batch records
+each document as soon as it is decided.
 
 ## Tool results
 

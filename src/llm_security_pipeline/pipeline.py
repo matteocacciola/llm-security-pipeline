@@ -112,6 +112,7 @@ from .services.output_guard import Canary, _redactor, clean_forbidden_literals
 from .services.scope_guard import DEFAULT_REVOCATION_TTL, ScopeError
 from .services.detectors import (
     DetectorEnsemble,
+    DetectorResult,
     EnsembleResult,
     Registration,
 )
@@ -147,6 +148,15 @@ AUDIT_SCHEMA_VERSION = 7
 # Chunks of one batch handed to the semantic detectors at a time. A wide
 # retrieval should not open one connection per document to a model server.
 MAX_CONCURRENT_CHUNK_SCORES = 8
+
+# How much of a document a detector is given at a time when it is ingested.
+# Small, because some text is dense: a table or a page of Chinese has four
+# times the tokens of English prose, and has to be read before the timeout.
+DETECTOR_PIECE_CHARS = 1500
+DETECTOR_PIECE_OVERLAP = 200
+
+# Documents of one `ingest_batch` in progress at a time.
+MAX_CONCURRENT_DOCUMENTS = 32
 
 _T = TypeVar("_T")
 
@@ -242,6 +252,34 @@ class RedisStreamAuditLogger(AuditLogger):
             maxlen=self._maxlen,
             approximate=True,
         )
+
+
+async def _gathered(calls: list[Coroutine[Any, Any, _T]]) -> list[_T]:
+    """All the results in order. If one fails, or nobody waits for them any
+    more, the others are stopped too."""
+    tasks = [asyncio.ensure_future(call) for call in calls]
+    try:
+        return list(await asyncio.gather(*tasks))
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _worst(parts: list[EnsembleResult]) -> EnsembleResult:
+    """The answer for a text whose parts were scored one by one."""
+    whole = EnsembleResult()
+    results: dict[str, DetectorResult] = {}
+    for part in parts:
+        for result in part.results:
+            if result.detector not in results or result.score > results[result.detector].score:
+                results[result.detector] = result
+        whole.errors.update(part.errors)
+        whole.error_types.update(part.error_types)
+        whole.enforcing_score = max(whole.enforcing_score, part.enforcing_score)
+        whole.advisory_score = max(whole.advisory_score, part.advisory_score)
+    whole.results = list(results.values())
+    return whole
 
 
 # ---------------------------------------------------------------------------
@@ -733,6 +771,7 @@ class SecurityPipeline:
             include_default_patterns=include_default_pii_patterns,
             canaries=(self.canary,) if self.canary is not None else None,
         )
+        self._ingest_slots = asyncio.Semaphore(MAX_CONCURRENT_CHUNK_SCORES)
         self.masking = masking
         self._masker = Masker(
             masking, self.output_guard, self.failure_policy.timeout_seconds,
@@ -902,6 +941,11 @@ class SecurityPipeline:
 
     async def review_queue(self, limit: int = 100):
         return await self.ingest_guard.review_queue(limit)
+
+    async def unchecked_documents(self, limit: int = 100) -> list[ProvenanceRecord]:
+        """Documents held back because a detector did not answer, oldest
+        first. Ingest them again once it does."""
+        return await self.ingest_guard.unchecked_documents(limit)
 
     async def approve_document(self, document_id: str) -> bool:
         decided = await self.ingest_guard.approve(document_id)
@@ -1445,13 +1489,7 @@ class SecurityPipeline:
             async with slots:
                 return await self._score(text)
 
-        tasks = [asyncio.ensure_future(score(text)) for text in texts]
-        try:
-            return list(await asyncio.gather(*tasks))
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        return await _gathered([score(text) for text in texts])
 
     def _merge_detectors(
         self,
@@ -1788,15 +1826,68 @@ class SecurityPipeline:
         """Scan a document on its way into a knowledge base and record the
         verdict. See services/ingest_guard.py for why this is a separate
         entry point from pre_process_external rather than the same scan run
-        earlier."""
-        verdict = await self.ingest_guard.ingest(
-            content, document_id=document_id, source_id=source_id, trust=trust,
-            shadow=self.enforcement == "shadow",
-        )
-        await self._record_ingest(verdict)
+        earlier.
+
+        Semantic detectors are asked too. If an enforcing one does not
+        answer, a document that would have been accepted is quarantined with
+        `verdict.unchecked` set, and listed by `unchecked_documents`."""
+        guard = self.ingest_guard
+        guard._require_store()
+
+        async def evaluate() -> IngestVerdict:
+            return guard.evaluate(content, document_id=document_id, source_id=source_id, trust=trust)
+
+        return await self._ingest(content, evaluate)
+
+    async def _ingest(
+        self, content: str, evaluate: Callable[[], Awaitable[IngestVerdict]],
+    ) -> IngestVerdict:
+        async with _background(self._score_document(content)) as scoring:
+            verdict = await evaluate()
+            ensemble = await scoring
+        verdict = self._with_detectors(verdict, ensemble)
+        shadow = self.enforcement == "shadow"
+        if self.ingest_guard.provenance_store is not None:
+            verdict = await self.ingest_guard.record(verdict, shadow=shadow)
+        elif shadow:
+            verdict = self.ingest_guard.shadowed(verdict)
+        await self._record_ingest(verdict, ensemble)
         return verdict
 
-    async def _record_ingest(self, verdict: IngestVerdict) -> None:
+    async def _score_document(self, content: str) -> EnsembleResult | None:
+        """What the detectors say of a document, read in pieces: a whole one
+        can be longer than a model reads, or than it can read before its
+        timeout."""
+        limit = (self.ingest_guard.sanitizer or self.sanitizer).max_scan_chars
+        if not self.detectors or (limit is not None and len(content) > limit):
+            # Too long to be scanned is refused whatever a detector says.
+            return None
+        step = DETECTOR_PIECE_CHARS - DETECTOR_PIECE_OVERLAP
+        return _worst(await _gathered([
+            self._score_piece(content[start:start + DETECTOR_PIECE_CHARS])
+            for start in range(0, max(1, len(content) - DETECTOR_PIECE_OVERLAP), step)
+        ]))
+
+    async def _score_piece(self, piece: str) -> EnsembleResult:
+        # Shared by all the documents being ingested.
+        async with self._ingest_slots:
+            return await self.detectors.score(piece, ingest=True)
+
+    def _with_detectors(self, verdict: IngestVerdict, ensemble: EnsembleResult | None) -> IngestVerdict:
+        if ensemble is None:
+            return verdict
+        enforcing = {r.name: r for r in self.detectors.registrations if r.name in self.detectors.enforcing}
+        quarantine_at, _ = self.ingest_guard._thresholds_for(verdict.trust)
+        return self.ingest_guard.with_detectors(
+            verdict, self.detectors.combine(verdict.risk_score, ensemble),
+            fired=[
+                r.detector for r in ensemble.results
+                if r.detector in enforcing and enforcing[r.detector].contribution(r) >= quarantine_at
+            ],
+            unavailable=any(name in enforcing for name in ensemble.errors),
+        )
+
+    async def _record_ingest(self, verdict: IngestVerdict, ensemble: EnsembleResult | None) -> None:
         self.metrics.increment(
             "requests_total", stage="ingest",
             outcome=verdict.decision, enforcement=self.enforcement,
@@ -1814,6 +1905,7 @@ class SecurityPipeline:
             "would_decide": verdict.would_decide,
             "risk_score": verdict.risk_score,
             "reasons": list(verdict.reasons),
+            "detectors": ensemble.as_audit() if ensemble is not None else None,
         })
 
     async def ingest_batch(
@@ -1823,21 +1915,15 @@ class SecurityPipeline:
         source_id) triples.
 
         Scanning is pure and CPU-bound, so it goes across the process pool
-        on the same terms as pre_process_external_batch; recording the
-        verdicts is I/O and happens afterwards, concurrently.
+        on the same terms as pre_process_external_batch. Each document is
+        recorded as soon as it is decided, so that a batch cut short keeps
+        what it has done.
         """
         if not documents:
             return []
         loop = asyncio.get_running_loop()
-
-        if len(documents) < self.external_scan_parallel_min_chunks:
-            verdicts = [
-                self.ingest_guard.evaluate(
-                    content, document_id=document_id, source_id=source_id, trust=trust,
-                )
-                for content, document_id, source_id in documents
-            ]
-        else:
+        guard = self.ingest_guard
+        if len(documents) >= self.external_scan_parallel_min_chunks:
             # The guard sent to the worker processes is a copy stripped of
             # everything that talks to a backend: the provenance store owns
             # a connection, and the ResilientBackend holds a callback bound
@@ -1845,33 +1931,25 @@ class SecurityPipeline:
             # business being duplicated per worker. `evaluate` is pure and
             # needs neither. Recording and failure handling stay in this
             # process, where the connection and the breakers live.
-            scanner = dataclasses.replace(
-                self.ingest_guard, provenance_store=None, resilience=None, failure_policy=None,
-            )
-            verdicts = await asyncio.gather(*[
-                loop.run_in_executor(
-                    self.process_executor,
-                    functools.partial(
-                        scanner.evaluate,
-                        content, document_id=document_id, source_id=source_id, trust=trust,
-                    ),
-                )
-                for content, document_id, source_id in documents
-            ])
+            guard = dataclasses.replace(guard, provenance_store=None, resilience=None, failure_policy=None)
+        # Not all at once: waiting for a connection counts against the store's
+        # timeout.
+        slots = asyncio.Semaphore(MAX_CONCURRENT_DOCUMENTS)
 
-        if self.enforcement == "shadow":
-            verdicts = [self.ingest_guard.shadowed(v) for v in verdicts]
-        if self.ingest_guard.provenance_store is not None:
-            await asyncio.gather(*[
-                self.ingest_guard.provenance_store.record(ProvenanceRecord(
-                    document_id=v.document_id, content_hash=v.content_hash,
-                    source_id=v.source_id, trust=v.trust,
-                    decision=v.decision, risk_score=v.risk_score,
-                ))
-                for v in verdicts
-            ])
-        await asyncio.gather(*[self._record_ingest(v) for v in verdicts])
-        return list(verdicts)
+        async def ingest(content: str, document_id: str, source_id: str) -> IngestVerdict:
+            scan = functools.partial(
+                guard.evaluate, content, document_id=document_id, source_id=source_id, trust=trust,
+            )
+
+            async def evaluate() -> IngestVerdict:
+                if guard is self.ingest_guard:
+                    return scan()
+                return await loop.run_in_executor(self.process_executor, scan)
+
+            async with slots:
+                return await self._ingest(content, evaluate)
+
+        return await _gathered([ingest(*document) for document in documents])
 
     async def verify_retrieved(self, content: str, *, document_id: str) -> RetrievalVerdict:
         """Check a retrieved chunk against what was recorded when it was

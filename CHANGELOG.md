@@ -28,6 +28,14 @@ that pre-1.0 minor releases may include breaking changes, called out below.
 - `RedisPlaceholderStore`, behind the `redis-masking` extra, for when the
   process that puts the data back is not the one that masked it. Encrypted,
   with an expiry.
+- **Semantic detectors at ingest.** `ingest_document` and `ingest_batch` now ask
+  the registered detectors, reading long documents in pieces. If an enforcing
+  one does not answer, a document that would have been accepted is quarantined
+  with the reason `detector_unavailable`; `unchecked_documents()` lists these,
+  apart from the review queue, to be ingested again. One already accepted and
+  unchanged stays accepted. If you have enforcing
+  detectors, expect ingestion to take longer and to hold back more. The
+  `ingest` audit event has a new `detectors` field.
 - Metrics: `masking_errors_total`, and `findings_total` with `stage="masking"`.
 - Audit: a `masking` event with how many values of each category, never which.
   `AUDIT_SCHEMA_VERSION` is now 7.
@@ -41,6 +49,9 @@ that pre-1.0 minor releases may include breaking changes, called out below.
   text is wrapped and the image stays.
 - **LangChain: session and principal inside a chain or graph.** Calling
   `GuardedChatModel` in a node without passing `config` on lost them.
+- `ingest_batch` wrote its records outside the failure policy: no timeout, no
+  circuit breaker, and the backend's own exception instead of
+  `BackendUnavailable`. It now does as `ingest_document`.
 - The documentation of `GuardedChatModel` said that `bind_tools` and
   `with_structured_output` work. They do not.
 

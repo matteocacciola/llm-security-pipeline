@@ -219,6 +219,11 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     (f"{SRC}/contrib/langchain.py",
      "        prepared, masked = await self._mask(prepared, session_id, principal)\n        return prepared, pre,",
      "        masked = None\n        return prepared, pre,", "langchain conversation sent unmasked"),
+    (f"{SRC}/services/ingest_guard.py",
+     "            decision = QUARANTINE if unchecked else decision\n", "",
+     "document accepted though a detector never read it"),
+    (f"{SRC}/pipeline.py",
+     "            ensemble = await scoring\n        verdict = self", "            ensemble = None\n        verdict = self", "detectors not asked at ingest"),
 ]
 
 

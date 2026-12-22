@@ -39,6 +39,7 @@ from __future__ import annotations
 import dataclasses
 
 import hashlib
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from ..sessions.stores import ProvenanceRecord, ProvenanceStore
@@ -56,6 +57,11 @@ from .sanitizer import SanitizationResult, Sanitizer
 ACCEPT = "accept"
 QUARANTINE = "quarantine"
 REJECT = "reject"
+# How the provenance record of a quarantined document reads when nothing was
+# found in it, but a detector it had to pass did not answer. Kept apart from
+# the review queue: these need ingesting again, not a person's judgement.
+UNCHECKED = "unchecked"
+DETECTOR_UNAVAILABLE = "detector_unavailable"
 
 # Trust tiers, in descending order of how much benefit of the doubt a
 # source gets. The names are conventions, not an enum: add your own tiers
@@ -104,6 +110,8 @@ class IngestVerdict:
     # enforcement would have done. Equal to `decision` otherwise. Same
     # shape as blocked/would_block on the request path.
     would_decide: str = ""
+    # Quarantined only because a detector did not answer: ingest it again.
+    unchecked: bool = False
 
     @property
     def accepted(self) -> bool:
@@ -189,7 +197,7 @@ class IngestGuard:
         """Scan and decide, without recording anything. Pure and
         side-effect free, so it parallelizes across a process pool."""
         trust = trust or self.default_trust
-        quarantine_at, reject_at = self._thresholds_for(trust)
+        quarantine_at, _ = self._thresholds_for(trust)
 
         # Both are filled in by __post_init__; the fields stay Optional so
         # the constructor can take None to mean "use the default". Reading
@@ -221,12 +229,7 @@ class IngestGuard:
             reasons.append("exfil_url")
             score = max(score, 0.8 if exfil.blocked else 0.5)
 
-        decision = ACCEPT
-        if score >= reject_at:
-            decision = REJECT
-        elif score >= quarantine_at:
-            decision = QUARANTINE
-
+        decision = self._decision(score, trust)
         return IngestVerdict(
             document_id=document_id,
             source_id=source_id,
@@ -237,6 +240,32 @@ class IngestGuard:
             scan=scan,
             reasons=tuple(reasons),
             would_decide=decision,
+        )
+
+    def _decision(self, score: float, trust: str) -> str:
+        quarantine_at, reject_at = self._thresholds_for(trust)
+        if score >= reject_at:
+            return REJECT
+        return QUARANTINE if score >= quarantine_at else ACCEPT
+
+    def with_detectors(
+        self, verdict: IngestVerdict, score: float, fired: Sequence[str], unavailable: bool,
+    ) -> IngestVerdict:
+        """The verdict once the semantic detectors have had their say: the
+        `score` they bring it to, the names of those that `fired`, and
+        whether one that had to be asked was `unavailable`."""
+        score = round(score, 2)
+        reasons = [*verdict.reasons, *(f"detector:{name}" for name in fired)]
+        decision = verdict.decision if score <= verdict.risk_score else self._decision(score, verdict.trust)
+        unchecked = unavailable and decision == ACCEPT
+        if unavailable:
+            # In an index it would be read again and again, and nothing would
+            # say that it was never checked.
+            reasons.append(DETECTOR_UNAVAILABLE)
+            decision = QUARANTINE if unchecked else decision
+        return dataclasses.replace(
+            verdict, decision=decision, would_decide=decision, reasons=tuple(reasons),
+            risk_score=max(score, verdict.risk_score), unchecked=unchecked,
         )
 
     # -- provenance ------------------------------------------------------
@@ -255,9 +284,17 @@ class IngestGuard:
 
     async def review_queue(self, limit: int = 100) -> list[ProvenanceRecord]:
         """Quarantined documents, oldest first."""
+        return await self._recorded_as(QUARANTINE, limit)
+
+    async def unchecked_documents(self, limit: int = 100) -> list[ProvenanceRecord]:
+        """Documents held back because a detector did not answer, oldest
+        first. Ingest them again once it does; that replaces the record."""
+        return await self._recorded_as(UNCHECKED, limit)
+
+    async def _recorded_as(self, decision: str, limit: int) -> list[ProvenanceRecord]:
         store = self._require_store()
         result = await self._resilience().run(
-            PROVENANCE, lambda: store.list_by_decision(QUARANTINE, limit), instance=READS,
+            PROVENANCE, lambda: store.list_by_decision(decision, limit), instance=READS,
         )
         return [] if isinstance(result, Degraded) else result
 
@@ -298,7 +335,9 @@ class IngestGuard:
         record_rejected: bool = True,
         shadow: bool = False,
     ) -> IngestVerdict:
-        """Evaluate and record the verdict against `document_id`.
+        """Evaluate and record the verdict against `document_id`. Without
+        semantic detectors, which belong to the pipeline: see
+        `SecurityPipeline.ingest_document`.
 
         With `shadow=True` the real verdict is computed and reported in
         `would_decide`, but the document is recorded as accepted: a dry
@@ -308,19 +347,30 @@ class IngestGuard:
         stays retrievable; the audit log and metrics say what would have
         happened. Turn it off before trusting the queue.
         """
+        self._require_store()
         verdict = self.evaluate(
             content, document_id=document_id, source_id=source_id, trust=trust,
         )
+        return await self.record(verdict, record_rejected=record_rejected, shadow=shadow)
+
+    async def record(
+        self, verdict: IngestVerdict, *, record_rejected: bool = True, shadow: bool = False,
+    ) -> IngestVerdict:
+        """Write a verdict down, and return it as it was written."""
+        store = self._require_store()
         if shadow:
             verdict = self.shadowed(verdict)
-        store = self._require_store()
+        if verdict.unchecked and await self._already_accepted(verdict):
+            # Ingesting a knowledge base again during an outage must not take
+            # out of it what has not changed since it was accepted.
+            return dataclasses.replace(verdict, decision=ACCEPT, would_decide=ACCEPT, unchecked=False)
         if verdict.accepted or record_rejected:
             record = ProvenanceRecord(
                 document_id=verdict.document_id,
                 content_hash=verdict.content_hash,
                 source_id=verdict.source_id,
                 trust=verdict.trust,
-                decision=verdict.decision,
+                decision=UNCHECKED if verdict.unchecked else verdict.decision,
                 risk_score=verdict.risk_score,
             )
             # A verdict that is not recorded is a document that will read as
@@ -329,11 +379,23 @@ class IngestGuard:
             await self._resilience().run(PROVENANCE, lambda: store.record(record))
         return verdict
 
+    async def _already_accepted(self, verdict: IngestVerdict) -> bool:
+        store = self._require_store()
+        earlier = await self._resilience().run(
+            PROVENANCE, lambda: store.get(verdict.document_id), instance=READS,
+        )
+        return (
+            isinstance(earlier, ProvenanceRecord) and earlier.decision == ACCEPT
+            and earlier.content_hash == verdict.content_hash and earlier.trust == verdict.trust
+        )
+
     @staticmethod
     def shadowed(verdict: IngestVerdict) -> IngestVerdict:
         """The verdict as shadow mode records it: accepted, with what
         enforcement would have done kept in `would_decide`."""
-        return dataclasses.replace(verdict, decision=ACCEPT, would_decide=verdict.decision)
+        return dataclasses.replace(
+            verdict, decision=ACCEPT, would_decide=verdict.decision, unchecked=False,
+        )
 
     async def verify_retrieved(self, content: str, *, document_id: str) -> RetrievalVerdict:
         """Check retrieved content against the record made at ingest.

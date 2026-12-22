@@ -58,7 +58,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import NamedTuple, Protocol, runtime_checkable
 
-from ..resilience import DETECTOR, Degraded, FailurePolicy, ResilientBackend
+from ..resilience import DETECTOR, BackendUnavailable, Degraded, FailurePolicy, ResilientBackend
 
 ADVISORY = "advisory"
 ENFORCING = "enforcing"
@@ -153,6 +153,11 @@ class Registration:
     _slots: "asyncio.Semaphore | contextlib.nullcontext[None]" = field(
         init=False, repr=False, compare=False,
     )
+    # With a limit, documents being ingested take one place at most, so that a
+    # user's message waits for one piece of a document and not for all of it.
+    _ingest_slot: "asyncio.Semaphore | contextlib.nullcontext[None]" = field(
+        init=False, repr=False, compare=False,
+    )
 
     def __post_init__(self) -> None:
         if self.mode not in _MODES:
@@ -162,11 +167,12 @@ class Registration:
         if not 0.0 <= self.threshold <= 1.0:
             raise ValueError("Registration.threshold must be between 0 and 1.")
         if self.max_concurrency is None:
-            self._slots = contextlib.nullcontext()
+            self._slots = self._ingest_slot = contextlib.nullcontext()
         elif self.max_concurrency < 1:
             raise ValueError("Registration.max_concurrency must be at least 1, or None for no limit.")
         else:
             self._slots = asyncio.Semaphore(self.max_concurrency)
+            self._ingest_slot = asyncio.Semaphore(1)
         if not getattr(self.detector, "name", None):
             raise ValueError("A detector must have a non-empty `name`; it labels the audit record.")
 
@@ -271,7 +277,12 @@ class DetectorEnsemble:
     def enforcing(self) -> list[str]:
         return [r.name for r in self.registrations if r.mode == ENFORCING]
 
-    async def score(self, text: str) -> EnsembleResult:
+    async def score(self, text: str, *, ingest: bool = False) -> EnsembleResult:
+        """`ingest` is for documents on their way into an index. Failures
+        there are counted by breakers of their own, so that a run of difficult
+        documents does not switch detection off for users, and are always
+        reported in `errors`: the document can wait, whatever the policy is
+        for a request."""
         if not self.registrations:
             return EnsembleResult()
 
@@ -283,7 +294,7 @@ class DetectorEnsemble:
                 self.cache_hits += 1
                 return cached[1]
 
-        result = await self._score_uncached(text)
+        result = await self._score_uncached(text, ingest)
 
         if key is not None and not result.errors:
             self._cache[key] = (time.monotonic(), result)
@@ -299,9 +310,9 @@ class DetectorEnsemble:
         config = "|".join(f"{r.name}:{r.mode}:{r.weight}:{r.threshold}" for r in self.registrations)
         return hashlib.sha256(f"{config}\x00{text}".encode()).hexdigest()
 
-    async def _score_uncached(self, text: str) -> EnsembleResult:
+    async def _score_uncached(self, text: str, ingest: bool) -> EnsembleResult:
         outcomes = await asyncio.gather(
-            *(self._run_one(r, text) for r in self.registrations)
+            *(self._run_one(r, text, ingest) for r in self.registrations)
         )
 
         result = EnsembleResult()
@@ -321,7 +332,9 @@ class DetectorEnsemble:
                 result.advisory_score = max(result.advisory_score, contribution)
         return result
 
-    async def _run_one(self, registration: Registration, text: str) -> "DetectorResult | _NoResult":
+    async def _run_one(
+        self, registration: Registration, text: str, ingest: bool,
+    ) -> "DetectorResult | _NoResult":
         """Run one detector, returning its result or a reason it has none.
 
         Never returns a score for a detector that failed: the caller puts
@@ -353,9 +366,17 @@ class DetectorEnsemble:
                 ))
                 raise
 
-        async with registration._slots:
-            raw = await self._resilience.run(DETECTOR, call, instance=registration.name)
-        if isinstance(raw, Degraded):
+        raw: object
+        if ingest:
+            async with registration._ingest_slot, registration._slots:
+                try:
+                    raw = await self._resilience.run(DETECTOR, call, instance=f"{registration.name}:ingest")
+                except BackendUnavailable:
+                    raw = None
+        else:
+            async with registration._slots:
+                raw = await self._resilience.run(DETECTOR, call, instance=registration.name)
+        if isinstance(raw, Degraded) or (raw is None and ingest):
             unavailable = "unavailable (timed out or circuit open)"
             return captured[0] if captured else _NoResult(unavailable, unavailable)
         normalized = _normalize(registration.name, raw)

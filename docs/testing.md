@@ -88,6 +88,8 @@ Tests live in `tests/` and run with pytest (`asyncio_mode = "auto"`, see
   user reads.
 - `test_masking.py` – personal data masked and put back, what happens when it
   cannot be, and the encrypted table in Redis.
+- `test_ingest_detectors.py` – semantic detectors at ingest, and documents held
+  back because one did not answer.
 - `test_external_batch.py` – that a batch of chunks gets the verdicts,
   metrics and audit events the same chunks get one by one.
 - `test_breaker_properties.py` – the circuit breaker under arbitrary
