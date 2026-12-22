@@ -253,4 +253,4 @@ async def test_a_failing_store(audit):
 
     assert SECRET in str(raised.value.__cause__ or raised.value.cause)
     assert audit.only("backend_degraded")["reason"] == "Refused"
-    assert all(data["schema_version"] == AUDIT_SCHEMA_VERSION == 6 for _, data in audit.events)
+    assert all(data["schema_version"] == AUDIT_SCHEMA_VERSION == 7 for _, data in audit.events)

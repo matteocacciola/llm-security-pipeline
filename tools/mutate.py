@@ -191,6 +191,23 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
      "name model that finds nothing starts anyway"),
     (f"{SRC}/contrib/onnx_models.py",
      "                if in_line <= _LIST_LINE_WORDS:", "                if False:", "names one per line run together"),
+    (f"{SRC}/services/masking.py",
+     "            if link < len(starts) and starts[link] < match.end():", "            if False:",
+     "personal data put back inside a link"),
+    (f"{SRC}/services/masking.py",
+     "            while f\"<{label}_{number}>\" in taken:", "            while False:",
+     "placeholder the user wrote given to a person"),
+    (f"{SRC}/services/masking.py",
+     "placeholders if span.priority < _FROM_MODEL else tags", "tags", "identifier in angle brackets not masked"),
+    (f"{SRC}/services/masking.py",
+     "*(_Span(m.start(), m.end(), category(m[0]), _REPEATED) for m in again.finditer(text)),", "",
+     "known name not hidden where the model misses it"),
+    (f"{SRC}/pipeline.py",
+     "                    if not shadow:\n                        await self._audit(\"masking\"", "                    if False:\n                        await self._audit(\"masking\"",
+     "text sent when it could not be masked"),
+    (f"{SRC}/pipeline.py",
+     "return json.dumps([principal, session_id])", "return json.dumps([session_id])",
+     "placeholder table shared between users"),
 ]
 
 

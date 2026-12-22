@@ -82,6 +82,8 @@ Tests live in `tests/` and run with pytest (`asyncio_mode = "auto"`, see
 - `test_onnx_models.py` – the local models, with stand-ins for the runtime.
   With `LLM_SECURITY_MODEL_DIR` set to a folder holding `gliner/` and
   `injection/`, also the real ones.
+- `test_masking.py` – personal data masked and put back, what happens when it
+  cannot be, and the encrypted table in Redis.
 - `test_external_batch.py` – that a batch of chunks gets the verdicts,
   metrics and audit events the same chunks get one by one.
 - `test_breaker_properties.py` – the circuit breaker under arbitrary
@@ -134,7 +136,7 @@ only Redis up still exercises the Redis cases and cleanly skips the
 PostgreSQL/MySQL ones instead of failing.
 
 Every audit event carries `schema_version` (`AUDIT_SCHEMA_VERSION`,
-currently 6); it is bumped whenever a field is added, renamed or changes
+currently 7); it is bumped whenever a field is added, renamed or changes
 meaning, so a consumer can branch on it instead of finding out when its
 parser breaks. The history is in `CHANGELOG.md`.
 
@@ -150,8 +152,7 @@ The example service under `examples/` has its own tests, run in CI: an
 example that no longer runs teaches the wrong integration.
 
 `make mutate` (`tools/mutate.py`) breaks one security decision at a time —
-the expiry check, the hold-back, the fail-closed policy, twenty-five in
-all — and reports whether any test noticed. A green suite proves nothing
+the expiry check, the hold-back, the fail-closed policy and so on — and reports whether any test noticed. A green suite proves nothing
 about what it would catch; a surviving mutant is a decision no test
 protects. It is slow (the suite runs once per mutation) and deliberately
 not a CI gate; run it when you touch a guard. The first run found one:
@@ -173,7 +174,7 @@ stylistic ones are not, because a lint job whose output is mostly noise is
 one people learn to skip.
 
 ```bash
-uv sync --extra redis --extra postgres --extra mysql   # drivers used by the test suite
+uv sync --extra redis --extra redis-masking --extra postgres --extra mysql   # drivers used by the test suite
 
 docker run -d --rm -p 6379:6379 redis:7-alpine
 docker run -d --rm -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:16-alpine

@@ -85,7 +85,7 @@ import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
-from collections.abc import AsyncIterator, Awaitable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Coroutine, Sequence
 from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 from .services import (
@@ -107,6 +107,7 @@ from .services import (
     SessionLimits,
     RateLimitExceeded,
 )
+from .services.masking import Masked, Masker, Masking, MaskingUnavailable
 from .services.output_guard import Canary, _redactor, clean_forbidden_literals
 from .services.scope_guard import DEFAULT_REVOCATION_TTL, ScopeError
 from .services.detectors import (
@@ -141,7 +142,7 @@ logger = logging.getLogger(__name__)
 # Stamped on every audit event. Bump it when a field is added, renamed or
 # changes meaning, so a consumer parsing the stream can branch on it instead
 # of discovering the change when its parser breaks. History in CHANGELOG.md.
-AUDIT_SCHEMA_VERSION = 6
+AUDIT_SCHEMA_VERSION = 7
 
 # Chunks of one batch handed to the semantic detectors at a time. A wide
 # retrieval should not open one connection per document to a model server.
@@ -564,6 +565,7 @@ class SecurityPipeline:
         limits_for: "Callable[[str | None], SessionLimits | None] | None" = None,
         foreign_identifiers: "Callable[[str], Any] | None" = None,
         canary: "Canary | bool | None" = None,
+        masking: Masking | None = None,
         rate_limiter: SessionRateLimiter | None = None,
         audit_logger: AuditLogger | None = None,
         pii_config_path: str | None = None,
@@ -715,6 +717,9 @@ class SecurityPipeline:
             include_default_patterns=include_default_pii_patterns,
             canaries=(self.canary,) if self.canary is not None else None,
         )
+        self._masker = Masker(
+            masking, self.output_guard, self.failure_policy.timeout_seconds,
+        ) if masking is not None else None
         if output_guard is not None and self.canary is not None and self.canary not in output_guard.canaries:
             # A caller-supplied guard has to know about the canary too, or
             # the marker is planted and nothing is watching for it.
@@ -1063,6 +1068,8 @@ class SecurityPipeline:
         it, or worker processes/connections leak."""
         if self._owns_process_executor:
             self.process_executor.shutdown(wait=True, cancel_futures=False)
+        if self._masker is not None:
+            self._masker.close()
         if self.state_backend is not None:
             await self.state_backend.aclose()
 
@@ -1539,7 +1546,81 @@ class SecurityPipeline:
 
     # -- Output ---------------------------------------------------------
 
-    async def post_process(self, model_output: str, principal: str | None = None) -> PostProcessResult:
+    # -- Personal data ------------------------------------------------------
+
+    async def mask(
+        self, texts: Sequence[str], session_id: str | None = None, principal: str | None = None,
+    ) -> Masked:
+        """Replace personal data with placeholders in everything about to be
+        sent to the model: the history as well as the new message, in one
+        call, so that they are numbered together.
+
+        Raises `MaskingUnavailable` if any of it could not be checked. In
+        shadow mode it never raises and the texts come back unchanged; what
+        would have been masked is counted.
+
+        `session_id` and `principal` are used only with `Masking(store=...)`,
+        which keeps one table for each of them.
+        """
+        masker = self._require_masker()
+        shadow = self.enforcement == "shadow"
+        conversation = None if shadow else self._conversation(session_id, principal, "mask")
+        error: str | None = None
+        with self.tracer.span("mask", enforcement=self.enforcement) as span:
+            with self.metrics.timed("scan_duration_seconds", stage="masking"):
+                try:
+                    masked = await masker.mask(texts, conversation)
+                except MaskingUnavailable as exc:
+                    error = type(exc.__cause__ or exc).__name__
+                    self.metrics.increment("masking_errors_total")
+                    if not shadow:
+                        await self._audit("masking", {"masked": {}, "error": error})
+                        raise
+                    masked = Masked(tuple(texts))
+            span.set_attribute("categories", sorted(masked.counts))
+        if shadow:
+            masked = Masked(tuple(texts), masked.counts)
+        for category, count in masked.counts.items():
+            self.metrics.increment("findings_total", count, stage="masking", kind="masked", category=category)
+        await self._audit("masking", {"masked": masked.counts, "error": error})
+        return masked
+
+    async def recall_masked(self, session_id: str, principal: str | None = None) -> Masked:
+        """What `mask` returned for this session, for a process that did not
+        call it. Needs `Masking(store=...)`. `texts` is empty."""
+        masker = self._require_masker()
+        if self.enforcement == "shadow":
+            return Masked(())
+        conversation = self._conversation(session_id, principal, "recall_masked")
+        return await masker.recall(conversation or session_id)
+
+    def _require_masker(self) -> Masker:
+        if self._masker is None:
+            raise RuntimeError("Nothing to mask with: pass masking=Masking(...) to SecurityPipeline.")
+        return self._masker
+
+    def _conversation(self, session_id: str | None, principal: str | None, operation: str) -> str | None:
+        """Whose table to use, or None for one that lasts for this call."""
+        if self._masker is None or self._masker.masking.store is None:
+            return None
+        if session_id is None:
+            raise ValueError(f"{operation} needs a session_id, because the placeholders are kept per session.")
+        self._require_principal(principal, operation)
+        # Kept apart, unlike in `session_key`: a session id that a client made
+        # up to look like somebody else's key would read their data.
+        return json.dumps([principal, session_id])
+
+    def restore(self, text: str, masked: Masked) -> str:
+        """Put the data back, everywhere but inside links. `post_process`
+        does it when given `masked=`; use this for text that has already been
+        through it."""
+        return masked.restore(text)
+
+    async def post_process(
+        self, model_output: str, principal: str | None = None, masked: Masked | None = None,
+    ) -> PostProcessResult:
+        """Check the model's answer. With the `masked` that `mask` returned,
+        the personal data is put back into `safe_text` afterwards."""
         with self._collecting_degradations() as degraded, self.tracer.span(
             "post_process", enforcement=self.enforcement,
         ) as span:
@@ -1550,6 +1631,8 @@ class SecurityPipeline:
             span.set_attribute("secret_categories", list(result.scan.secret_findings))
             span.set_attribute("system_prompt_overlap_score", result.scan.system_prompt_overlap_score)
         result = dataclasses.replace(result, degraded=tuple(degraded))
+        if masked is not None and not result.blocked:
+            result = dataclasses.replace(result, safe_text=masked.restore(result.safe_text))
         self._record_output_metrics(result, streamed=False)
         return result
 

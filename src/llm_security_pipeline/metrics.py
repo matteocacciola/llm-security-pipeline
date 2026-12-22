@@ -109,6 +109,11 @@ METRICS: dict[str, tuple[str, tuple[str, ...], str, tuple[float, ...] | None]] =
         "Detectors that did not answer. These contribute nothing rather "
         "than zero, so a rise here means the ensemble is quietly weaker.", None,
     ),
+    "masking_errors_total": (
+        COUNTER, (),
+        "Texts that could not be masked. Outside shadow mode, each is a "
+        "request that was refused.", None,
+    ),
     "degradations_total": (
         COUNTER, ("operation", "decision"),
         "Guards that could not run because a backend was unreachable. "

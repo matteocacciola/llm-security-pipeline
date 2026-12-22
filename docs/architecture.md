@@ -16,6 +16,8 @@ How the library is put together, what is deliberately parallel and what delibera
 - `services/scope_guard.py` – signed capability tokens (HMAC-SHA256) with
   scope, TTL and anti-replay for gating agent tool calls. Async; delegates
   replay tracking to a pluggable `NonceStore`.
+- `services/masking.py` – personal data replaced by placeholders before the
+  model and put back after; see [Masking](masking.md)
 - `services/output_guard.py` – credential/PII detection and system-prompt
   leak detection. Patterns come from `config_loader.py` /
   `config/patterns.json`.
@@ -29,6 +31,7 @@ How the library is put together, what is deliberately parallel and what delibera
   `SessionStore`) for the pipeline's shared mutable state, plus in-memory
   implementations for local development, unit tests and single-process
   deployments.
+- `sessions/placeholder_stores.py` – the encrypted placeholder table in Redis
 - `sessions/redis_stores.py` – Redis implementations of those interfaces,
   using atomic Lua scripts so state is correct under concurrent access
   from multiple processes. Requires the optional `redis` extra.

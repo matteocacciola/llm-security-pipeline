@@ -1,4 +1,5 @@
 from .entities import Entity, EntityRecognizer
+from .masking import Masked, Masking, MaskingUnavailable
 from .sanitizer import (
     Sanitizer,
     scan_text,
@@ -86,6 +87,9 @@ from .rate_limiter import SessionRateLimiter, SessionLimits, RateLimitExceeded
 __all__ = [
     "Entity",
     "EntityRecognizer",
+    "Masked",
+    "Masking",
+    "MaskingUnavailable",
     "Sanitizer",
     "scan_text",
     "SanitizationResult",

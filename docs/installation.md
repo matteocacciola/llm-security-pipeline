@@ -44,6 +44,7 @@ uv add "llm-security-pipeline[redis]"     # Redis backend
 uv add "llm-security-pipeline[postgres]"  # PostgreSQL backend (asyncpg)
 uv add "llm-security-pipeline[mysql]"     # MySQL/MariaDB backend (aiomysql)
 uv add "llm-security-pipeline[models]"    # local models for names and attacks, in any language
+uv add "llm-security-pipeline[redis-masking]"  # encrypted placeholder table in Redis
 ```
 
 Note that `uv.lock` pins versions for *this repo's* development and CI

@@ -281,6 +281,7 @@ The series worth building a dashboard on first:
 | `would_block_total` vs `blocks_total` | What enforcement would do if you switched shadow mode off. The whole point of shadow mode, and currently the reason people grep logs. |
 | `risk_score{kind}` | The score distribution, split into the lexical score and the score the decision was actually taken on. Tuning a threshold against the wrong one of those is easy to do. |
 | `detector_score{detector,mode}` | Whether an advisory detector is ready to enforce. |
+| `masking_errors_total` | Texts that could not be masked. Outside shadow mode each one is a request that was refused. |
 | `detector_errors_total` | A detector that did not answer contributes nothing rather than zero, so a rise here means the ensemble is quietly weaker without any score moving. |
 | `degradations_total{decision="open"}` | Requests served with part of the checking skipped. |
 | `findings_total{category}` | Which patterns earn their place and which only ever fire on false positives. |

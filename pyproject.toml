@@ -38,6 +38,7 @@ Changelog = "https://github.com/matteocacciola/llm-security-pipeline/blob/main/C
 
 [project.optional-dependencies]
 redis = ["redis>=5.0"]
+redis-masking = ["redis>=5.0", "cryptography>=42"]
 images = ["pillow>=10"]
 postgres = ["asyncpg>=0.29"]
 metrics = [
@@ -57,6 +58,7 @@ models = [
     "tokenizers>=0.21",
 ]
 all = [
+    "cryptography>=42",
     "redis>=5.0",
     "pillow>=10",
     "asyncpg>=0.29",

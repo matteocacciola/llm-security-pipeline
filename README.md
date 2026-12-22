@@ -119,6 +119,7 @@ Read in this order the first time; dip in afterwards.
 | [Deployment](docs/deployment.md) | Multi-process correctness, the signing key, connection reuse, configuration as data (`PipelineConfig`), what happens when the backend is down, input size limits. |
 | [Identity and capability tokens](docs/identity-and-tokens.md) | Where the identity boundary falls, binding tokens and session state to a principal, rotating the signing key without downtime. |
 | [The guards](docs/guards.md) | Ingestion-time scanning, non-text input, the canary, streaming output, side-channel exfiltration, invisible-codepoint smuggling. |
+| [Masking personal data](docs/masking.md) | Names, addresses and account numbers replaced before the model sees them, and put back in the answer. |
 | [Detection, tuning and measurement](docs/detection-and-tuning.md) | Extending the patterns, semantic detectors, choosing thresholds, shadow mode, metrics. |
 | [LangChain integration](src/llm_security_pipeline/contrib/langchain.py) | `GuardedChatModel`, `guard_retriever`, `guard_tool`: the pipeline in front of and behind a chain, with per-request identity from the run config. |
 | [Testing](docs/testing.md) | What each test file checks and why, the backend integration tests, the lint and type gates, the audit schema version. |
