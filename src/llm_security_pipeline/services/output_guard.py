@@ -7,9 +7,9 @@ Covers three categories:
 1. Secret/credential leaks and generic PII — regex-based, driven by a
    PatternRegistry (see config_loader.py) so the pattern list can be
    extended or overridden via an external config.json without touching
-   this file. Card numbers and phone numbers are handled separately below
-   because they need extra logic (Luhn checksum, digit-count filtering)
-   beyond a plain regex match.
+   this file. Card numbers, IBANs and phone numbers are handled separately
+   below because they need extra logic (checksums, digit-count filtering,
+   telling a date from a phone number) beyond a plain regex match.
 2. System prompt leak: text-overlap similarity, which still works if the
    model translates or partially paraphrases the system prompt into
    another language, because it is based on overlap of normalized tokens
@@ -23,6 +23,7 @@ import unicodedata
 from bisect import bisect_right
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import date
 
 from ..config_loader import PatternRegistry
 
@@ -49,6 +50,100 @@ OVERSIZED_OUTPUT_PLACEHOLDER = (
 
 _CC_CANDIDATE_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 _PHONE_RE = re.compile(r"(\+?\d{1,3}[\s.-]?)?(\(?\d{2,4}\)?[\s.-]?){2,4}\d{2,4}")
+
+# A date written with hyphens or dots, or two of them joined into a period.
+# Standing on its own: not the middle of a longer number, and not in the
+# spaced form phone numbers also take.
+def _date_pattern(name: str) -> str:
+    return (
+        rf"(?P<{name}>\d{{4}}(?P<{name}_a>[.-])\d{{1,2}}(?P={name}_a)\d{{1,2}}"
+        rf"|\d{{1,2}}(?P<{name}_b>[.-])\d{{1,2}}(?P={name}_b)\d{{4}})"
+    )
+
+
+_DATE_RE = re.compile(
+    r"(?<![\d+])(?<!\d[.-])" + _date_pattern("first")
+    + r"(?:-" + _date_pattern("second") + r")?(?![.-]?\d)"
+)
+
+# What follows the check digits, by country, from the SWIFT IBAN registry:
+# n digits, a letters, c either. The structure matters as much as the
+# checksum, which one sentence in a hundred satisfies by chance: "Il 14
+# gennaio ..." starts like an Israeli IBAN, but has letters where those have
+# digits.
+_IBAN_STRUCTURES = {
+    country: structure
+    for structure, countries in {
+        "11n": "NO",
+        "12n": "BE",
+        "14n": "DK FI FO GL SD",
+        "2a 12n": "FK",
+        "4a 10n": "NL",
+        "15n": "SI",
+        "3n 10c 2n": "MK",
+        "16n": "AT BA EE LT MN XK",
+        "3n 13c": "KZ LU",
+        "17n": "HR",
+        "4a 13c": "LV",
+        "5n 12c": "CH LI",
+        "18n": "CR DE ME RS VA",
+        "2a 16n": "GE",
+        "4a 14c": "BH",
+        "4a 14n": "GB IE",
+        "4a 6n 8c": "BG",
+        "19n": "AE IL SO TL",
+        "3n 16c": "OM",
+        "4a 15c": "GI",
+        "4a 15n": "IQ",
+        "20c": "MD",
+        "20n": "CZ ES SE SK TN",
+        "2n 18c": "SA",
+        "4a 16c": "PK RO",
+        "4a 16n": "VG",
+        "8n 12c": "AD",
+        "21n": "LY PT ST",
+        "22n": "IS",
+        "6n 16c": "TR",
+        "10n 11c 2n": "FR MC",
+        "1a 10n 12c": "IT SM",
+        "23n": "BI DJ MR",
+        "7n 16c": "GR",
+        "24c": "GT",
+        "24n": "HU PL",
+        "4a 20c": "AZ",
+        "4a 20n": "HN NI SV",
+        "4c 20n": "DO",
+        "4c 4n 16c": "BY",
+        "4n 20c": "LB",
+        "8n 16c": "AL CY",
+        "23n 1a 1c": "BR",
+        "25n": "EG",
+        "4a 21c": "PS QA",
+        "6n 19c": "UA",
+        "4a 19n 3a": "MU",
+        "4a 22c": "KW",
+        "4a 4n 18c": "JO YE",
+        "4a 20n 3a": "SC",
+        "4a 5n 18c": "MT",
+        "4a 24c": "LC",
+        "14n 15c": "RU",
+    }.items()
+    for country in countries.split()
+}
+_IBAN_CLASSES = {"n": "[0-9]", "a": "[A-Za-z]", "c": "[A-Za-z0-9]"}
+
+
+def _iban_pattern(structure: str) -> re.Pattern[str]:
+    # A single separator is allowed anywhere: banks group the digits
+    # differently, and not always in fours.
+    runs = "".join(
+        rf"(?:[\s-]?{_IBAN_CLASSES[run[-1]]}){{{run[:-1]}}}" for run in structure.split()
+    )
+    return re.compile(runs + r"(?![A-Za-z0-9])")
+
+
+_IBAN_START_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2})[\s-]?[0-9]{2}(?=[\s-]?[A-Za-z0-9])")
+_IBAN_REST_RES = {country: _iban_pattern(st) for country, st in _IBAN_STRUCTURES.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -150,6 +245,51 @@ def _luhn_check(number: str) -> bool:
                 d -= 9
         checksum += d
     return checksum % 10 == 0
+
+
+def _iban_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for head in _IBAN_START_RE.finditer(text):
+        pattern = _IBAN_REST_RES.get(head.group(1).upper())
+        rest = pattern.match(text, head.end()) if pattern else None
+        if rest is None:
+            continue
+        iban = re.sub(r"[\s-]", "", text[head.start():rest.end()])
+        # ISO 7064 mod 97-10: letters count as 10 to 35.
+        if int("".join(str(int(c, 36)) for c in iban[4:] + iban[:4])) % 97 == 1:
+            spans.append((head.start(), rest.end()))
+    return spans
+
+
+def _is_date(written: str) -> bool:
+    parts = [int(part) for part in re.split(r"[.-]", written)]
+    if len(written.partition("-")[0].partition(".")[0]) == 4:
+        year, options = parts[0], [(parts[1], parts[2])]
+    else:
+        # Day first or month first, as either is in use.
+        year, options = parts[2], [(parts[1], parts[0]), (parts[0], parts[1])]
+    # The years people write about: 06-12-3456 is a phone number.
+    if not 1900 <= year < 2100:
+        return False
+    for month, day in options:
+        try:
+            date(year, month, day)
+        except ValueError:
+            continue
+        return True
+    return False
+
+
+def _without_dates(text: str) -> str:
+    """`text`, same length, with valid dates blanked out. Blanked rather than
+    skipped, so that a phone number written right after a date is still
+    found, and found from its first digit."""
+    def blank(match: re.Match[str]) -> str:
+        if _is_date(match["first"]) and (match["second"] is None or _is_date(match["second"])):
+            return "\0" * len(match[0])
+        return match[0]
+
+    return _DATE_RE.sub(blank, text)
 
 
 def _tokenize(text: str) -> set[str]:
@@ -391,15 +531,23 @@ class OutputGuard:
                 if match.group(0):
                     spans.append(_Span(match.start(), match.end(), name, priority=1))
 
+        # IBANs, then blanked for the searches below: they would otherwise
+        # start inside one and run on into the amount or number after it.
+        rest = text
+        for start, end in _iban_spans(text):
+            spans.append(_Span(start, end, "iban", priority=1))
+            rest = rest[:start] + "\0" * (end - start) + rest[end:]
+
         # Credit card: regex only finds *candidates*, Luhn checksum decides.
-        for match in _CC_CANDIDATE_RE.finditer(text):
+        for match in _CC_CANDIDATE_RE.finditer(rest):
             if _luhn_check(match.group(0)):
                 spans.append(_Span(match.start(), match.end(), "credit_card", priority=1))
 
         # Phone numbers: the regex is intentionally permissive to cover many
         # international formats, which means it produces false positives.
         # Treat this category as a signal to review, not an automatic block.
-        for match in _PHONE_RE.finditer(text):
+        # Dates are the one look-alike that can be told apart for certain.
+        for match in _PHONE_RE.finditer(_without_dates(rest)):
             raw = match.group(0)
             if len(re.sub(r"\D", "", raw)) < 8:
                 continue

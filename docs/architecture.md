@@ -124,4 +124,6 @@ without any changes.
    rather than the sum, so a wide retrieval does not flag a session for
    being wide.
 5. **Phone-number PII detection is intentionally permissive** and produces
-   false positives; treat it as a signal to review, not an automatic block.
+   false positives, such as order numbers and IP addresses; treat it as a
+   signal to review, not an automatic block. A valid date or period written
+   with hyphens or dots is not reported.

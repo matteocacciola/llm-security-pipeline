@@ -48,6 +48,14 @@ that pre-1.0 minor releases may include breaking changes, called out below.
 - **Brackets in the text of a link or image hid its URL** from `ExfilGuard`:
   `[![logo](a.png)](url)`, `[see [1]](url)` and `![a \] b](url)` were not
   checked.
+- **Structured identifiers were redacted in part or not at all.** An IBAN
+  was missed, or had only its digits redacted as a phone number: it now has
+  its own category, `iban`, checked against the country's structure and
+  the check digits, however it is spaced. An email address is redacted to the end
+  of its domain (`.co.uk` was left visible), and an Italian tax code is found
+  in lowercase too.
+- **Dates were redacted as phone numbers.** A valid date written with hyphens
+  or dots no longer is. Order numbers and IP addresses still are.
 - **`generic_high_entropy_secret` depended on the rest of the line.** A
   lowercase hash blocked the response only if a capital letter came after it,
   and a stream could decide differently from a buffered response. The capital

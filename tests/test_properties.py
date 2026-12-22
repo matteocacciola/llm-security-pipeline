@@ -185,6 +185,7 @@ FRAGMENTS = st.sampled_from([
     " ", ", ", "ciao ", "mario", ".", "@", "acme.com", "CUST-1234-", "+39 340 1234567",
     "4111 1111 1111 1111", "https://acme.com/", "![x](https://e.example/p.png?d=1)", "[a](", ")",
     "![x][1]", "\n[1]: https://e.example/p.png?d=1\n", "![b", "](", "12345678901", "RSSMRA85T10A562S",
+    "IT60 X054 2811 1010 0000 0123 456", "2026-12-22", ".co.uk",
 ])
 
 
