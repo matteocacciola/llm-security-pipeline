@@ -159,6 +159,35 @@ def test_an_uncertain_name_depends_on_the_threshold(gliner):
     assert found("maybe", find(gliner(threshold=0.1)[0], "maybe")) == [("maybe", "person")]
 
 
+def test_an_english_pronoun_is_not_a_name(gliner):
+    names = {**NAMES, "he": (0, 3.0), "She": (0, 5.0), "It": (2, 2.0), "IT": (2, 3.0), "He Wei": (0, 4.0)}
+    recognizer, _ = gliner(names)
+    text = "She said he left. It is late, says IT to He Wei and Maria Rossi"
+    assert found(text, find(recognizer, text)) == [
+        ("IT", "organization"), ("He Wei", "person"), ("Maria Rossi", "person"),
+    ]
+
+
+@pytest.mark.parametrize("text", [
+    "Wang\nHe\nLiu", "Patient: He\nborn in May", "On leave: Chen, He, Kumar", "Kaiming He wrote it",
+    "He and Wang left", "Regards,\nHe", "| He | 14 |", "Il paziente He sta bene",
+])
+def test_he_is_also_a_surname(gliner, text):
+    recognizer, _ = gliner({**NAMES, "He": (0, 3.0)})
+    assert ("He", "person") in found(text, find(recognizer, text))
+
+
+@pytest.mark.parametrize("text", ["He left.", "It rained. He left.", "Notes\n- He left.", 'She said: "no". He left'])
+def test_he_at_the_start_of_a_sentence_is_a_pronoun(gliner, text):
+    recognizer, _ = gliner({**NAMES, "He": (0, 3.0)})
+    assert found(text, find(recognizer, text)) == []
+
+
+def test_a_pronoun_does_not_hide_the_longer_name_it_is_part_of(gliner):
+    recognizer, _ = gliner({**NAMES, "He": (0, 5.0), "He he": (0, 4.0)})
+    assert found("He he left", find(recognizer, "He he left")) == [("He he", "person")]
+
+
 def test_only_the_categories_asked_for(gliner):
     recognizer, _ = gliner(categories=("person",))
     text = "Maria Rossi Paris"
@@ -260,6 +289,11 @@ def test_a_model_that_finds_nothing_refuses_to_start(gliner):
         gliner(names={})
 
 
+def test_unknown_weights_are_refused():
+    with pytest.raises(ValueError, match="fp32"):
+        GlinerRecognizer(weights="fp8")
+
+
 def test_an_unknown_category_is_refused(gliner):
     with pytest.raises(ValueError, match="categories"):
         gliner(categories=("animal",))
@@ -352,9 +386,13 @@ def runtime(monkeypatch):
     return seen
 
 
-@pytest.mark.parametrize("compressed, weights", [(False, "onnx/model_fp16.onnx"), (True, "onnx/model_uint8.onnx")])
-def test_the_files_come_from_a_pinned_revision(runtime, compressed, weights):
-    GlinerRecognizer(compressed=compressed, threads=2)
+@pytest.mark.parametrize("options, weights", [
+    ({}, "onnx/model.onnx"),
+    ({"weights": "fp16"}, "onnx/model_fp16.onnx"),
+    ({"weights": "uint8"}, "onnx/model_uint8.onnx"),
+])
+def test_the_files_come_from_a_pinned_revision(runtime, options, weights):
+    GlinerRecognizer(**options, threads=2)
     pinned = (onnx_models.GLINER_REPO, onnx_models.GLINER_REVISION)
     assert runtime["downloads"] == [(pinned[0], name, pinned[1]) for name in ("tokenizer.json", weights)]
     assert len(pinned[1]) == 40
@@ -362,10 +400,10 @@ def test_the_files_come_from_a_pinned_revision(runtime, compressed, weights):
 
 
 def test_local_files_are_used_without_the_network(runtime, tmp_path):
-    for name in ("tokenizer.json", "model_fp16.onnx"):
+    for name in ("tokenizer.json", "model.onnx"):
         (tmp_path / name).touch()
     GlinerRecognizer(model_dir=tmp_path)
-    assert runtime["downloads"] == [] and runtime["weights"] == str(tmp_path / "model_fp16.onnx")
+    assert runtime["downloads"] == [] and runtime["weights"] == str(tmp_path / "model.onnx")
 
 
 def test_no_network_says_what_to_do(runtime, monkeypatch):
@@ -392,7 +430,7 @@ def test_a_threshold_that_is_not_a_probability_is_refused(threshold):
 
 
 def test_a_missing_local_file_is_named(tmp_path):
-    with pytest.raises(ModelError, match="tokenizer.json|model_fp16.onnx"):
+    with pytest.raises(ModelError, match="tokenizer.json|model.onnx"):
         GlinerRecognizer(model_dir=tmp_path)
 
 

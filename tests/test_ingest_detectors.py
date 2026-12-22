@@ -278,21 +278,24 @@ async def test_a_batch_records_each_document_when_it_is_done():
 
 
 async def test_a_large_batch_does_not_wait_for_the_store_all_at_once():
-    class Pool(InMemoryProvenanceStore):
-        slots = asyncio.Semaphore(2)
+    class Counting(InMemoryProvenanceStore):
+        now = most = 0
 
         async def record(self, record):
-            async with self.slots:
-                await asyncio.sleep(0.002)
+            self.now += 1
+            self.most = max(self.most, self.now)
+            await asyncio.sleep(0)
             await super().record(record)
+            self.now -= 1
 
+    store = Counting()
     async with SecurityPipeline(
-        session_identity="untrusted", ingest_guard=IngestGuard(provenance_store=Pool()),
-        failure_policy=FailurePolicy(timeout_seconds=0.3), external_scan_parallel_min_chunks=10_000,
+        session_identity="untrusted", ingest_guard=IngestGuard(provenance_store=store),
+        external_scan_parallel_min_chunks=10_000,
     ) as pipeline:
-        pipeline.ingest_guard.resilience = pipeline._resilience
-        verdicts = await pipeline.ingest_batch([(CLEAN, f"d{i}", "s") for i in range(800)])
+        verdicts = await pipeline.ingest_batch([(CLEAN, f"d{i}", "s") for i in range(300)])
     assert all(v.accepted for v in verdicts)
+    assert 1 < store.most <= 32
 
 
 async def test_without_a_store_nothing_is_read_for_a_single_document():

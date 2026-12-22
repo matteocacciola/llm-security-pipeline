@@ -60,13 +60,18 @@ A recognizer is a model and makes mistakes both ways. Some names will be
 missed, more of them in some languages than in others, and some ordinary words
 masked: they come back in the answer, but the model does not see them.
 
+`GlinerRecognizer` downloads its model, 1.2 GB, the first time it is created,
+and uses about 2 GB of memory. `weights="fp16"` takes about half of both and
+finds the same names in about twice the time; `weights="uint8"` takes 0.35 GB
+and is the fastest, but misses more. `model_dir=` uses files you have already.
+
 ## When something goes wrong
 
 If the text cannot be checked, `mask` raises `MaskingUnavailable` and there is
 nothing to send. Answer with a 503. There is no setting to let it through.
 `Masking(timeout_seconds=...)`, 30 by default, bounds the wait.
 
-Without a GPU, `GlinerRecognizer` reads about 900 characters a second. Each
+Without a GPU, `GlinerRecognizer` reads about 1,500 characters a second. Each
 text is read once and its findings remembered, as positions, so a turn costs
 the new message and not the history. The first call for a long history or a
 long document pays for all of it: raise the timeout if you send those.

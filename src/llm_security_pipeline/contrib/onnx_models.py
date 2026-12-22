@@ -63,6 +63,33 @@ _WINDOW_OVERLAP_WORDS = 15
 # does not see line breaks, and reads names one per line as one long name.
 _LIST_LINE_WORDS = 8
 
+# The model takes these for people and organizations, and they were more than
+# half of its mistakes in English. But "He" is also a common Chinese surname,
+# and "IT" a department: with a capital it counts as a pronoun only where a
+# sentence starts and goes on, as in "He left". "Wang, He, Liu" is names.
+_PRONOUNS = frozenset(("he", "she", "it", "they", "him", "them", "his", "hers", "its", "their", "theirs"))
+_SENTENCE_START_RE = re.compile(r"(?:^|[.!?][\"'”’)]*\s|\n)[\s\-*•]*\Z")
+_SENTENCE_GOES_ON_RE = re.compile(r"[ \t]+(?!(?:and|or|et|und|oder)\b)[a-z]{2}")
+
+
+def _is_pronoun(text: str, start: int, end: int) -> bool:
+    word = text[start:end]
+    if word in _PRONOUNS:
+        return True
+    return (
+        word[0].lower() + word[1:] in _PRONOUNS
+        and _SENTENCE_START_RE.search(text, max(0, start - 20), start) is not None
+        and _SENTENCE_GOES_ON_RE.match(text, end) is not None
+    )
+
+
+# The same model three ways, with the threshold that suits its scores.
+_GLINER_WEIGHTS = {
+    "fp32": ("onnx/model.onnx", 0.2),
+    "fp16": ("onnx/model_fp16.onnx", 0.2),
+    "uint8": ("onnx/model_uint8.onnx", 0.1),
+}
+
 # The longest entity the recognizer can return, in words. Fixed by the model.
 _MAX_ENTITY_WORDS = 12
 
@@ -183,12 +210,17 @@ class GlinerRecognizer:
 
     `threshold` trades missed names for ordinary words taken as names; the
     default was chosen for masking, where a missed name is the worse of the
-    two. `compressed=True` is a smaller and faster model that misses more.
-    It has its own default threshold, because its scores run lower.
+    two.
+
+    `weights` chooses between three files of the same model. "fp32", the
+    default, takes 1.2 GB on disk and 2 GB of memory. "fp16" takes about half
+    of both and gives the same answers, in about twice the time. "uint8" takes 0.35 GB and is the
+    fastest, but misses more; its scores run lower, so it has a default
+    threshold of its own.
 
     Expect ordinary words among the results, such as "the customer" taken for
-    a person. Without a GPU it takes about 0.15 s for a sentence and one
-    second for every 900 characters.
+    a person. Without a GPU it takes about 0.06 s for a sentence and one
+    second for every 1,500 characters.
     """
 
     name = "gliner"
@@ -200,22 +232,23 @@ class GlinerRecognizer:
         categories: Iterable[str] = CATEGORIES,
         threshold: float | None = None,
         *,
-        compressed: bool = False,
+        weights: str = "fp32",
         model_dir: str | Path | None = None,
         threads: int | None = None,
     ):
         self.categories = tuple(categories)
         if not self.categories or not set(self.categories) <= set(self.CATEGORIES):
             raise ValueError(f"categories must be some of {self.CATEGORIES}, got {self.categories}.")
+        if weights not in _GLINER_WEIGHTS:
+            raise ValueError(f"weights must be one of {tuple(_GLINER_WEIGHTS)}, got {weights!r}.")
+        file, default_threshold = _GLINER_WEIGHTS[weights]
         if threshold is None:
-            threshold = 0.1 if compressed else 0.2
+            threshold = default_threshold
         if not 0.0 < threshold < 1.0:
             raise ValueError("threshold must be between 0 and 1.")
         self.threshold = threshold
         self._session, tokenizer = _load(
-            GLINER_REPO, GLINER_REVISION,
-            "onnx/model_uint8.onnx" if compressed else "onnx/model_fp16.onnx",
-            model_dir, threads,
+            GLINER_REPO, GLINER_REVISION, file, model_dir, threads,
         )
         self._encoder = _Encoder(tokenizer)
         # The model is told what to look for ahead of the text. Always all
@@ -232,7 +265,7 @@ class GlinerRecognizer:
             raise ModelError(
                 "The name recognition model found no name in a sentence that has one, so it "
                 "does not work on this machine and would let every name through. "
-                "Use compressed=False, or a different onnxruntime version."
+                "Use weights=\"fp32\", or a different onnxruntime version."
             )
 
     async def find(self, text: str) -> Sequence[Entity]:
@@ -247,7 +280,7 @@ class GlinerRecognizer:
         kept: list[Entity] = []
         for score, begin, end, label in sorted(candidates, reverse=True):
             start, stop = words[begin].start, words[end].end
-            if start < stop and all(stop <= e.start or start >= e.end for e in kept):
+            if start < stop and not _is_pronoun(text, start, stop) and all(stop <= e.start or start >= e.end for e in kept):
                 kept.append(Entity(start, stop, self.CATEGORIES[label], score))
         return sorted((e for e in kept if e.category in self.categories), key=lambda e: e.start)
 
