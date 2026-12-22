@@ -43,6 +43,11 @@ if guarded.blocked:
     await websocket.replace(guarded.replacement_text)
 ```
 
+With LangChain there is nothing to call: `GuardedChatModel` masks the whole
+conversation, tool results and earlier tool calls included, and puts the data
+back in the reply. Images, files and reasoning blocks signed by the provider
+are sent as they are.
+
 ## What is masked
 
 | | Found by |

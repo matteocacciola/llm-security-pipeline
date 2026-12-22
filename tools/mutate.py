@@ -216,6 +216,9 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
      "placeholder split across a stream not put back"),
     (f"{SRC}/services/masking.py",
      "    return opening + text[cut:]", "    return text[cut:]", "long link forgotten in a stream"),
+    (f"{SRC}/contrib/langchain.py",
+     "        prepared, masked = await self._mask(prepared, session_id, principal)\n        return prepared, pre,",
+     "        masked = None\n        return prepared, pre,", "langchain conversation sent unmasked"),
 ]
 
 

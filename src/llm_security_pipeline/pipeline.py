@@ -733,6 +733,7 @@ class SecurityPipeline:
             include_default_patterns=include_default_pii_patterns,
             canaries=(self.canary,) if self.canary is not None else None,
         )
+        self.masking = masking
         self._masker = Masker(
             masking, self.output_guard, self.failure_policy.timeout_seconds,
         ) if masking is not None else None

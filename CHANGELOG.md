@@ -22,7 +22,8 @@ that pre-1.0 minor releases may include breaking changes, called out below.
   and credentials with placeholders such as `<PERSON_1>` before the model sees
   them; `post_process(reply, masked=masked)` puts them back after the answer
   has been checked, and never inside a link. `guard_stream(..., masked=masked)`
-  does the same for a stream. If the text cannot be checked,
+  does the same for a stream, and LangChain's `GuardedChatModel` for the whole
+  conversation. If the text cannot be checked,
   `MaskingUnavailable` is raised and nothing is sent. See `docs/masking.md`.
 - `RedisPlaceholderStore`, behind the `redis-masking` extra, for when the
   process that puts the data back is not the one that masked it. Encrypted,
@@ -32,6 +33,16 @@ that pre-1.0 minor releases may include breaking changes, called out below.
   `AUDIT_SCHEMA_VERSION` is now 7.
 
 ### Fixed
+
+- **LangChain: replies and messages made of blocks.** `GuardedChatModel` showed
+  the user the Python form of a reply that came as a list of blocks, as OpenAI's
+  Responses API and Claude with thinking send it; it now shows its text. A user
+  message with an image reached the model as text, image included; now only its
+  text is wrapped and the image stays.
+- **LangChain: session and principal inside a chain or graph.** Calling
+  `GuardedChatModel` in a node without passing `config` on lost them.
+- The documentation of `GuardedChatModel` said that `bind_tools` and
+  `with_structured_output` work. They do not.
 
 - The OpenTelemetry example in `PythonLoggingAuditLogger` imported
   `LoggingHandler` from a module that does not have it.

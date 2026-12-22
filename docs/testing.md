@@ -84,6 +84,8 @@ Tests live in `tests/` and run with pytest (`asyncio_mode = "auto"`, see
   `injection/`, also the real ones.
 - `test_masking_stream.py` – the same for an answer that arrives in pieces,
   wherever it is cut.
+- `test_masking_langchain.py` – what a LangChain model is sent, and what the
+  user reads.
 - `test_masking.py` – personal data masked and put back, what happens when it
   cannot be, and the encrypted table in Redis.
 - `test_external_batch.py` – that a batch of chunks gets the verdicts,
