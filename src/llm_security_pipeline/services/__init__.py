@@ -84,6 +84,7 @@ from .detectors import (
     ADVISORY,
     ENFORCING,
 )
+from .topics import DEFAULT_TOPIC_CHUNK_CHARS, TopicDetector
 from .rate_limiter import SessionRateLimiter, SessionLimits, RateLimitExceeded
 
 __all__ = [
@@ -141,6 +142,8 @@ __all__ = [
     "combine_max",
     "ADVISORY",
     "ENFORCING",
+    "TopicDetector",
+    "DEFAULT_TOPIC_CHUNK_CHARS",
     "SessionRateLimiter",
     "SessionLimits",
     "IngestGuard",

@@ -64,6 +64,10 @@ Tests live in `tests/` and run with pytest (`asyncio_mode = "auto"`, see
   a sum, that a failed detector is excluded rather than scored zero (with
   an averaging combiner to prove the difference is real), and that a sync
   detector does not block the event loop.
+- `test_topics.py` – the topic detector, with a stand-in for the model: that a
+  model that does not work is refused or reported, never read as a clean text,
+  that a long text is read whole, that other requests go on meanwhile, and
+  that the work stops at the timeout.
 - `test_streaming_guard.py` – every case fed at four chunk sizes including
   one character at a time, because a seam bug shows up at one size and not
   another. Asserts on what was *emitted* rather than on what was detected,

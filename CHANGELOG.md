@@ -7,6 +7,14 @@ that pre-1.0 minor releases may include breaking changes, called out below.
 
 ## [Unreleased]
 
+### Added
+
+- **`TopicDetector`**, for texts about something they should not be about, such
+  as acquisitions or forecasts. You give it example sentences for each topic
+  and any function that turns texts into vectors; the library brings no model.
+  `threshold` has no default, because models do not share a scale. See
+  `docs/detection-and-tuning.md`.
+
 ## [0.4.1] — 2026-12-23
 
 ### Fixed

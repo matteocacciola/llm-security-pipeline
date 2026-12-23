@@ -87,6 +87,8 @@ this page says what it covers and where to read more; the details live in
   detector calibration — as aggregate metrics with no identifiers in them
 - Plugging in a model-based detector to cover the paraphrase gap the
   lexical heuristics leave open, without shipping a model
+- Noticing that a message is about something confidential, such as an
+  acquisition, with your examples and your embedding model
 - Scanning a response while it streams, without emitting anything that has
   not been seen whole
 - Deciding, per guard, whether an unreachable state backend means "refuse"

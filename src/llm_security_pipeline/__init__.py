@@ -104,6 +104,8 @@ from .services import (
     combine_max,
     ADVISORY,
     ENFORCING,
+    TopicDetector,
+    DEFAULT_TOPIC_CHUNK_CHARS,
     find_pii,
     find_secrets,
     SessionRateLimiter,
@@ -266,6 +268,8 @@ __all__ = [
     "combine_max",
     "ADVISORY",
     "ENFORCING",
+    "TopicDetector",
+    "DEFAULT_TOPIC_CHUNK_CHARS",
     "find_pii",
     "find_secrets",
     # Pattern configuration

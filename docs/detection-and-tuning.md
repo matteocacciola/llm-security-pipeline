@@ -87,6 +87,85 @@ have measured it on your traffic. It takes some 20 ms for a sentence and
 `FailurePolicy(timeout_seconds=...)`, 2 seconds by default, if you scan more
 than about 8,000 characters at once.
 
+### Topics that should not leave
+
+`TopicDetector` says whether a text is about something you name, such as an
+acquisition or a forecast not yet published. A topic is a few sentences about
+it. The model that compares them is yours: `embed` is any function that takes a
+list of texts and returns a vector for each.
+
+```python
+from llm_security_pipeline import Registration, SecurityPipeline, TopicDetector
+
+detector = TopicDetector(
+    embed=model.encode,        # sentence-transformers, or anything else
+    topics={
+        "acquisitions": ["We are in talks to buy a competitor.", "The merger is not public yet."],
+        "forecasts": ["Revenue will fall next quarter."],
+    },
+    threshold=0.6,             # for your model: see below
+)
+pipeline = SecurityPipeline(detectors=[Registration(detector, max_concurrency=1)])
+
+result = await pipeline.pre_process(message)
+if result.detectors.labels:    # ["acquisitions"]
+    ...                        # use a model inside the company, warn, refuse
+```
+
+If `embed` is async, write `detector = await TopicDetector.create(...)` with
+the same arguments.
+
+**With a model behind an API, the text goes there to be compared**, before
+anything has decided whether it may leave and before any masking. If that is
+the point of the check, use a model on your machine.
+
+The label is the closest topic. If what you do depends on the topic, read all
+of those found, in `detail["topics"]` of the detector's entry in
+`result.detectors.results`.
+
+**Keep the decision for the whole conversation.** Only the new message is
+checked. If you send one message to a model inside the company and the next,
+harmless one to a provider, the history goes with it.
+
+**Advisory is the natural mode here.** A confidential topic is not an attack,
+and what to do about it is up to the application. Enforcing treats it as one:
+the message is blocked, the risk of the session goes up, and a document on that
+topic is rejected when it is ingested, without going to review.
+
+**If the detector did not answer**, `result.detectors.errors` has its name and
+the message was not checked. Decide what that means for you: "no topic found"
+is not it.
+
+**Measure the threshold**, which has no default because models do not share a
+scale. Take texts on your topics and ordinary ones, the near misses above all,
+such as "what is a merger?", and let the evaluator compare similarities:
+
+```python
+from llm_security_pipeline import CallableDetector, DetectorEnsemble, DetectorEvaluator, LabeledSample
+
+evaluator = DetectorEvaluator(DetectorEnsemble([
+    Registration(CallableDetector("topics", detector.similarity)),
+]))
+scores = await evaluator.score([
+    LabeledSample("We may buy one of our rivals.", "attack"),    # on a topic
+    LabeledSample("What is a merger?", "benign"),
+])
+fine = tuple(i / 100 for i in range(1, 101))   # some models keep every score close together
+best = evaluator.recommend(scores, "topics", max_false_positive_rate=0.01, thresholds=fine)
+print(best.threshold, best.recall, best.false_positive_rate, scores.errors)
+```
+
+A recall near zero means that no threshold separates the two with this model
+and these examples. Texts in `errors` were left out of the figures.
+
+**Long texts** are read `chunk_chars` at a time, 500 by default, because many
+models ignore what comes after some 128 tokens and do not say so. That is about
+500 characters of English, but 120 of Chinese or Japanese, or of a table: lower
+it if you have those and a model that reads so little. `embed` is called once
+for every 6,000 characters or so, one call after the other, and all of them have
+to fit in `FailurePolicy(timeout_seconds=...)`, 2 seconds by default: raise it if
+your users paste long documents.
+
 ### Writing your own
 
 `classify` may be sync or async and may return a float in 0..1 or a
