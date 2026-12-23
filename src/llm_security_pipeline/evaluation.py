@@ -36,11 +36,16 @@ score has misunderstood what they are.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 from pathlib import Path
 
+from .services.entities import Entity, EntityRecognizer
+from .services.masking import _OPTIONAL
 from .services.sanitizer import Sanitizer
 
 if TYPE_CHECKING:
@@ -359,14 +364,255 @@ def _as_enforcing(result: "EnsembleResult", score: float) -> "EnsembleResult":
 
 
 # ---------------------------------------------------------------------------
+# Recognizer evaluation
+# ---------------------------------------------------------------------------
+# A detector is right or wrong about a text; a recognizer is right or wrong
+# about each piece of it. What counts is what masking would do: a name of which
+# half was found is a name of which half got out, and a person taken for a place
+# was hidden all the same. One taken for a date was not: dates are let through.
+
+
+@dataclass(frozen=True)
+class LabeledText:
+    """A text and the personal data in it. `group` is for telling results
+    apart, by language for example."""
+
+    text: str
+    entities: tuple[Entity, ...] = ()
+    group: str = ""
+
+    def __post_init__(self) -> None:
+        for entity in self.entities:
+            if not _inside(entity, self.text) or not _letters(entity, self.text):
+                raise ValueError(
+                    f"The {entity.category} at {entity.start}:{entity.end} marks nothing in its text "
+                    f"of {len(self.text)} characters."
+                )
+
+
+@dataclass
+class EntityScore:
+    """How many entities there were and how many of them were found; how many
+    were reported and how many of those were right."""
+
+    expected: int = 0
+    found: int = 0
+    reported: int = 0
+    right: int = 0
+
+    @property
+    def recall(self) -> float:
+        return self.found / self.expected if self.expected else 1.0
+
+    @property
+    def precision(self) -> float:
+        return self.right / self.reported if self.reported else 1.0
+
+    def f(self, beta: float = 2.0) -> float:
+        """Precision and recall in one number. With `beta` 2 recall weighs
+        more, as it should here: what is missed gets out, and what is hidden
+        by mistake comes back in the answer."""
+        weight = beta * beta
+        total = weight * self.precision + self.recall
+        return (1 + weight) * self.precision * self.recall / total if total else 0.0
+
+
+@dataclass
+class EntityScores:
+    """The outcome of one evaluation. `missed` and `wrong` are worth reading by
+    hand. `errors` counts by type the texts the recognizer failed on, which are
+    in no other figure."""
+
+    by_group: dict[tuple[str, str], EntityScore] = field(default_factory=dict)
+    missed: list[tuple[LabeledText, Entity]] = field(default_factory=list)
+    wrong: list[tuple[LabeledText, Entity]] = field(default_factory=list)
+    errors: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def groups(self) -> list[str]:
+        return sorted({group for group, _ in self.by_group})
+
+    @property
+    def categories(self) -> list[str]:
+        return sorted({category for _, category in self.by_group})
+
+    def total(self, group: str | None = None, category: str | None = None) -> EntityScore:
+        """For one group, one category, both, or everything."""
+        total = EntityScore()
+        for (its_group, its_category), score in self.by_group.items():
+            if group in (None, its_group) and category in (None, its_category):
+                total.expected += score.expected
+                total.found += score.found
+                total.reported += score.reported
+                total.right += score.right
+        return total
+
+    def report(self) -> str:
+        rows = [f"{'group':<12} {'category':<20} {'expected':>8} {'recall':>7} {'reported':>8} {'precision':>9} {'F2':>5}"]
+        rows.append("-" * len(rows[0]))
+        groups: list[str | None] = [*self.groups, None] if len(self.groups) > 1 else [None]
+        for group in groups:
+            for category in [*self.categories, None]:
+                score = self.total(group, category)
+                recall = f"{score.recall:.2f}" if score.expected else "-"
+                precision = f"{score.precision:.2f}" if score.reported else "-"
+                f2 = f"{score.f():.2f}" if score.expected and score.reported else "-"
+                rows.append(
+                    f"{'all' if group is None else group or '-':<12} {category or 'all':<20} {score.expected:>8} "
+                    f"{recall:>7} {score.reported:>8} {precision:>9} {f2:>5}"
+                )
+        if self.errors:
+            kinds = ", ".join(f"{kind}: {count}" for kind, count in sorted(self.errors.items()))
+            rows.append(f"{sum(self.errors.values())} text(s) could not be read and are not counted ({kinds})")
+        return "\n".join(rows)
+
+
+class EntityEvaluator:
+    """Measures a recognizer on texts where the personal data is marked.
+
+        evaluator = EntityEvaluator(GlinerRecognizer())
+        scores = await evaluator.score(load_texts("texts.jsonl"))
+        print(scores.report())
+
+    An entity is found when at least `min_coverage` of it was reported, spaces
+    aside; by default all of it. What was reported is right when at least half
+    of it is personal data.
+
+    A wrong category does not matter, except for `date`: masking lets dates
+    through, so a name taken for one gets out. If you use `Masking(also=...)`,
+    pass the same `also` here. With `match_category` every category matters, and
+    their names have to be the same in the texts.
+
+    `categories` limits the figures to some, for a recognizer that does not
+    look for others.
+    """
+
+    def __init__(
+        self,
+        recognizer: EntityRecognizer,
+        *,
+        categories: Iterable[str] | None = None,
+        min_coverage: float = 1.0,
+        match_category: bool = False,
+        also: Iterable[str] = (),
+    ):
+        if not 0.0 < min_coverage <= 1.0:
+            raise ValueError("min_coverage must be above 0 and at most 1.")
+        if isinstance(categories, str):
+            raise TypeError("categories must be a list of categories, not one string.")
+        self.recognizer = recognizer
+        self.categories = None if categories is None else frozenset(categories)
+        self.min_coverage = min_coverage
+        self.match_category = match_category
+        self._let_through = frozenset(_OPTIONAL) - frozenset(also)
+
+    async def score(self, texts: Iterable[LabeledText]) -> EntityScores:
+        """Raises `ValueError` if there is nothing to measure: no text could be
+        read, or none has any of `categories`. The figures would look perfect."""
+        scores = EntityScores()
+        read = 0
+        for labeled in texts:
+            try:
+                reported = await self._find(labeled.text)
+            except Exception as exc:
+                kind = type(exc).__name__
+                scores.errors[kind] = scores.errors.get(kind, 0) + 1
+                continue
+            read += 1
+            self._compare(labeled, reported, scores)
+        if not read:
+            raise ValueError(f"No text could be read, so there is nothing to measure. Errors: {scores.errors or 'none'}.")
+        if self.categories is not None and not scores.by_group:
+            raise ValueError(
+                f"None of the categories {sorted(self.categories)} is in the texts or was reported. "
+                "Their names have to be written the same way."
+            )
+        return scores
+
+    async def _find(self, text: str) -> Sequence[Entity]:
+        find: Any = self.recognizer.find
+        answer = find(text) if inspect.iscoroutinefunction(find) else await asyncio.to_thread(find, text)
+        entities: list[Entity] = list(await answer if inspect.isawaitable(answer) else answer)
+        if not all(_inside(entity, text) for entity in entities):
+            # Masking refuses it too.
+            raise ValueError("The recognizer reported a position outside the text.")
+        return entities
+
+    def _compare(self, labeled: LabeledText, reported: Sequence[Entity], scores: EntityScores) -> None:
+        def row(entity: Entity) -> EntityScore:
+            return scores.by_group.setdefault((labeled.group, entity.category), EntityScore())
+
+        for entity in filter(self._counts, labeled.entities):
+            row(entity).expected += 1
+            if self._covered(entity, reported, labeled.text) >= self.min_coverage:
+                row(entity).found += 1
+            else:
+                scores.missed.append((labeled, entity))
+        for entity in filter(self._counts, reported):
+            row(entity).reported += 1
+            if self._covered(entity, labeled.entities, labeled.text) >= _RIGHT:
+                row(entity).right += 1
+            else:
+                scores.wrong.append((labeled, entity))
+
+    def _counts(self, entity: Entity) -> bool:
+        return self.categories is None or entity.category in self.categories
+
+    def _as_good_as(self, one: str, other: str) -> bool:
+        if one == other:
+            return True
+        return not self.match_category and not self._let_through & {one, other}
+
+    def _covered(self, entity: Entity, others: Iterable[Entity], text: str) -> float:
+        """How much of `entity` is in `others`."""
+        letters = _letters(entity, text)
+        left = set(letters)
+        for other in others:
+            if self._as_good_as(other.category, entity.category):
+                left.difference_update(range(other.start, other.end))
+        return (len(letters) - len(left)) / len(letters) if letters else 0.0
+
+
+# How much of what was reported has to be personal data for it to be right. A
+# title or a comma too many is no false alarm, and the rest of the sentence is.
+_RIGHT = 0.5
+
+
+def _inside(entity: Entity, text: str) -> bool:
+    return 0 <= entity.start < entity.end <= len(text)
+
+
+def _letters(entity: Entity, text: str) -> list[int]:
+    return [i for i in range(entity.start, entity.end) if not text[i].isspace()]
+
+
+# ---------------------------------------------------------------------------
 # Corpus I/O
 # ---------------------------------------------------------------------------
+
+def load_texts(path: str | Path) -> list[LabeledText]:
+    """Read a JSONL file for `EntityEvaluator`: one {"text": ..., "entities":
+    [{"start": ..., "end": ..., "category": ...}]} per line, with an optional
+    "group". Positions count characters from zero, `end` excluded."""
+    texts = []
+    for line in Path(path).read_text(encoding="utf-8").split("\n"):  # not splitlines: a text may contain U+2028
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        data = json.loads(line)
+        texts.append(LabeledText(
+            text=data["text"],
+            entities=tuple(Entity(e["start"], e["end"], e["category"]) for e in data.get("entities", ())),
+            group=data.get("group", ""),
+        ))
+    return texts
+
 
 def load_samples(path: str | Path) -> list[LabeledSample]:
     """Read a JSONL corpus: one {"text": ..., "label": ...} per line, with
     optional "tags" and "source_id"."""
     samples = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    for line in Path(path).read_text(encoding="utf-8").split("\n"):  # not splitlines: a text may contain U+2028
         line = line.strip()
         if not line or line.startswith("#"):
             continue

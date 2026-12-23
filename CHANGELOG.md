@@ -7,6 +7,8 @@ that pre-1.0 minor releases may include breaking changes, called out below.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-23
+
 ### Added
 
 - **`TopicDetector`**, for texts about something they should not be about, such
@@ -14,6 +16,16 @@ that pre-1.0 minor releases may include breaking changes, called out below.
   and any function that turns texts into vectors; the library brings no model.
   `threshold` has no default, because models do not share a scale. See
   `docs/detection-and-tuning.md`.
+- **`EntityEvaluator`**, to measure any recognizer on your own texts: precision,
+  recall and F2 by category and by group, such as the language, and the lists of
+  what was missed and what was reported by mistake. A name found only in part
+  counts as missed. `load_texts` reads the marked texts from a file. See
+  `docs/masking.md`.
+
+### Fixed
+
+- `load_samples` could not read a file with a text that contains one of the
+  rarer line separators, such as U+2028.
 
 ## [0.4.1] — 2026-12-23
 
@@ -668,6 +680,7 @@ PostgreSQL and MySQL stores and tested against all three real backends.
   matched secrets as having been logged/forwarded unredacted, and rotate
   them.
 
+[0.5.0]: https://github.com/matteocacciola/llm-security-pipeline/releases/tag/v0.5.0
 [0.4.1]: https://github.com/matteocacciola/llm-security-pipeline/releases/tag/v0.4.1
 [0.4.0]: https://github.com/matteocacciola/llm-security-pipeline/releases/tag/v0.4.0
 [0.3.1]: https://github.com/matteocacciola/llm-security-pipeline/releases/tag/v0.3.1

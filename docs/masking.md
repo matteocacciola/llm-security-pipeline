@@ -88,6 +88,43 @@ sample is small and the English pronoun rule was written after seeing it, so
 take the figures as an indication and measure on your own texts. A higher
 `threshold` reports fewer ordinary words and misses more names.
 
+### Measuring a recognizer
+
+`EntityEvaluator` tells how many names a recognizer finds in your texts, and how
+many of those it reports are names. You need some texts where they are marked,
+one per line in a file:
+
+```json
+{"text": "Sono Mario Rossi", "entities": [{"start": 5, "end": 16, "category": "person"}], "group": "it"}
+```
+
+```python
+from llm_security_pipeline import EntityEvaluator, load_texts
+
+evaluator = EntityEvaluator(GlinerRecognizer(), categories=["person", "location", "organization"])
+scores = await evaluator.score(load_texts("texts.jsonl"))
+print(scores.report())        # by group and category
+for text, entity in scores.missed:
+    print(text.text[entity.start:entity.end])
+```
+
+- **Found means all of it.** Of "Mario Rossi", finding "Mario" lets "Rossi" out,
+  so it counts as missed. `min_coverage=0.75` accepts three quarters.
+- **What is reported is right** if at least half of it is personal data.
+- **A wrong category does not matter**, because the name is hidden anyway. The
+  exception is `date`: dates are let through, so a name taken for one counts as
+  missed. If you use `Masking(also=["date"])`, pass `also=["date"]` here too.
+  `match_category=True` makes every category count; their names in your texts
+  then have to be those of the recognizer.
+- **A text the recognizer failed on is in `scores.errors`** and in no other
+  figure. In an automatic check look at that too, not only at the recall. If no
+  text could be read, or none has the `categories` you asked for, `score` raises
+  `ValueError`.
+
+It measures the recognizer alone. Email addresses, account numbers and the rest
+of what the rules find are not in the figures, and neither is what masking adds:
+a name found in one sentence and hidden in the others too.
+
 ## When something goes wrong
 
 If the text cannot be checked, `mask` raises `MaskingUnavailable` and there is

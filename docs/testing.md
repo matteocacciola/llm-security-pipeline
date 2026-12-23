@@ -29,6 +29,8 @@ Tests live in `tests/` and run with pytest (`asyncio_mode = "auto"`, see
   like ordinary text, a failing extractor degrades visibly rather than
   reporting clean, and media risk feeds the same session budget as text.
 - `test_evaluation.py` – the threshold sweep and shadow mode.
+- `test_entity_evaluation.py` – the figures for a recognizer: that half a name
+  is a missed name, and that a text it failed on is not one without names.
 - `test_exfil_guard.py` – side-channel URL detection: zero-click channels,
   payload shapes, allowlist behaviour, and the pipeline wiring for both
   output and tool arguments.
