@@ -219,6 +219,8 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     (f"{SRC}/contrib/langchain.py",
      "        prepared, masked = await self._mask(prepared, session_id, principal)\n        return prepared, pre,",
      "        masked = None\n        return prepared, pre,", "langchain conversation sent unmasked"),
+    (f"{SRC}/services/masking.py",
+     "        texts = [_plain_escapes(text) for text in texts]\n", "", "name behind a JSON escape sent out"),
     (f"{SRC}/contrib/onnx_models.py",
      "        and _SENTENCE_START_RE.search(text, max(0, start - 20), start) is not None\n", "",
      "surname He sent out as a pronoun"),

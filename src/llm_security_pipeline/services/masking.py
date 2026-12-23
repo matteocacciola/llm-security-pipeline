@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
+import json
 import re
 from bisect import bisect_right
 from collections import OrderedDict
@@ -81,6 +82,8 @@ _LINK_START_CHARS = 256
 
 # Scripts that put no space between words, or attach endings to a name.
 _UNSPACED_RE = re.compile(r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+
+_ESCAPE_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|.)")
 
 # Texts whose findings are remembered: a conversation is masked again whole at
 # every turn, and reading it costs far more than keeping a few positions.
@@ -284,6 +287,34 @@ def _outside(span: _Span, kept: list[tuple[int, int]]) -> Iterator[_Span]:
         yield _Span(start, span.end, span.category, span.priority)
 
 
+def _plain_escapes(text: str) -> str:
+    """The same JSON, where no escape hides a value: "José" may be written
+    `Jos\\u00e9`, and a name on a new line `\\nAnna`, which reads as one word.
+
+    Only when the whole text is JSON, alone or between the tags that mark it as
+    data: elsewhere a backslash can be anything, such as a path.
+    """
+    if "\\" not in text:
+        return text
+    inner = text.strip()
+    if inner.startswith("<"):
+        inner = inner.partition("\n")[2].rpartition("\n")[0]
+    try:
+        json.loads(inner)
+    except (ValueError, RecursionError):
+        return text
+
+    def plain(escape: re.Match[str]) -> str:
+        if escape[1] is None:
+            return f"{escape[0]} " if escape[0][1] in "nrtbf" else escape[0]
+        char = chr(int(escape[1], 16))
+        # Not half of a pair, a control character, what JSON needs escaped, or
+        # what could write the tag that closes the data.
+        return char if char.isprintable() and char not in '"\\<>' or char == "\u00a0" else escape[0]
+
+    return _ESCAPE_RE.sub(plain, text)
+
+
 class Masker:
     """Applies a `Masking` with the rules of an output guard."""
 
@@ -306,6 +337,7 @@ class Masker:
         limit = self.output_guard.max_scan_chars
         if limit is not None and any(len(text) > limit for text in texts):
             raise MaskingUnavailable(f"A text is longer than the {limit} characters that are scanned.")
+        texts = [_plain_escapes(text) for text in texts]
         try:
             found = await asyncio.wait_for(self._find(texts), self.masking.timeout_seconds)
         except Exception as exc:

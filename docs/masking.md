@@ -60,6 +60,12 @@ A recognizer is a model and makes mistakes both ways. Some names will be
 missed, more of them in some languages than in others, and some ordinary words
 masked: they come back in the answer, but the model does not see them.
 
+A text that is JSON, alone or wrapped as data, is read without its escapes:
+`Jos\u00e9` is sent as `José`, and a space is added after `\n`, so that a name
+on a new line is seen. It stays valid JSON. JSON in the middle of other text is
+read as it is written, and a name next to an escape can be missed there: pass
+it as a text of its own.
+
 ### Choosing the model files
 
 `GlinerRecognizer` downloads its model the first time it is created;

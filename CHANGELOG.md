@@ -7,6 +7,17 @@ that pre-1.0 minor releases may include breaking changes, called out below.
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-23
+
+### Fixed
+
+- **Masking let names through in JSON.** In a text that is JSON, such as most
+  tool results, a name with an accent (`Jos\u00e9`) or at the start of a line
+  (`\nAnna`) was not recognized and reached the model. An email address or
+  account number at the start of a line was recognized with the `n` of the
+  escape, or not at all, and could leave JSON that does not parse. `mask` now
+  writes such letters as they are and adds a space after an escaped line break.
+
 ## [0.4.0] — 2026-12-22
 
 ### Added
@@ -649,6 +660,7 @@ PostgreSQL and MySQL stores and tested against all three real backends.
   matched secrets as having been logged/forwarded unredacted, and rotate
   them.
 
+[0.4.1]: https://github.com/matteocacciola/llm-security-pipeline/releases/tag/v0.4.1
 [0.4.0]: https://github.com/matteocacciola/llm-security-pipeline/releases/tag/v0.4.0
 [0.3.1]: https://github.com/matteocacciola/llm-security-pipeline/releases/tag/v0.3.1
 [0.3.0]: https://github.com/matteocacciola/llm-security-pipeline/releases/tag/v0.3.0

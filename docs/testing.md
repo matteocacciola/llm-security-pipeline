@@ -86,6 +86,8 @@ Tests live in `tests/` and run with pytest (`asyncio_mode = "auto"`, see
   wherever it is cut.
 - `test_masking_langchain.py` – what a LangChain model is sent, and what the
   user reads.
+- `test_masking_http.py` – that no personal data is in the HTTP request a real
+  OpenAI client sends, with a stand-in for the network.
 - `test_masking.py` – personal data masked and put back, what happens when it
   cannot be, and the encrypted table in Redis.
 - `test_ingest_detectors.py` – semantic detectors at ingest, and documents held
